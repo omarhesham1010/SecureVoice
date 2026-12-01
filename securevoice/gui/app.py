@@ -331,14 +331,14 @@ class SecureVoiceApp(tk.Tk):
 
         self.wifi_crack_btn = ttk.Button(step0, text="\U0001F513  Crack network password (brute-force)",
                                           command=self._run_wifi_bruteforce)
-        self.wifi_crack_btn.grid(row=1, column=0, sticky="w", pady=(6, 2), **pad)
+        self.wifi_crack_btn.grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(6, 2))
         self.wifi_status_var = tk.StringVar(value="network not joined yet -- relay settings are locked")
         tk.Label(step0, textvariable=self.wifi_status_var, font=("Consolas", 9),
                  bg=PANEL_BG, fg=GREY).grid(row=1, column=1, columnspan=3, sticky="w")
 
         self.wifi_discover_btn = ttk.Button(step0, text="\U0001F4E1  Discover devices on network",
                                              command=self._run_discovery)
-        self.wifi_discover_btn.grid(row=2, column=0, sticky="w", pady=(2, 2), **pad)
+        self.wifi_discover_btn.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
         self.wifi_discover_btn.state(["disabled"])
         self.wifi_peers_var = tk.StringVar()
         self.wifi_peers_combo = ttk.Combobox(step0, textvariable=self.wifi_peers_var, state="disabled", width=24)

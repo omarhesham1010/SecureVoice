@@ -2,8 +2,10 @@
 demo scripts used live in the discussion are not untested code."""
 import json
 import os
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -13,11 +15,26 @@ from Crypto.Cipher import DES
 from securevoice.attacks.bruteforce import brute_force_weak_pin, estimate_real_des_time
 from securevoice.attacks.passive import (
     load_capture, key_exposure_scan, entropy_report, ecb_pattern_scan, traffic_analysis_report,
+    decrypt_captured_message,
 )
 from securevoice.crypto.kdf import derive_weak_des_key
 from securevoice.net.framing import b64e
 from securevoice.net.relay_active import ActiveKeySubRelay
-from securevoice.config import MODE_HARDENED
+from securevoice.net.relay_transparent import TransparentRelay
+from securevoice.net.voice_link import VoiceLink
+from securevoice.config import CHUNK_BYTES, MODE_HARDENED, MODE_INSECURE
+
+
+def _always_trust(_name, _fp):
+    return True
+
+
+def _free_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
 
 
 class TestBruteForce(unittest.TestCase):
@@ -138,6 +155,115 @@ class TestMitmListenButton(unittest.TestCase):
         relay.last_pcm = b"\x00\x01" * 100
         relay.last_label = "A->B"
         self.assertTrue(relay.play_last())  # headless CI: play_pcm() is a safe no-op, listening works on real audio HW
+
+
+class TestActiveRelayForwardsRealVoice(unittest.TestCase):
+    """Requirement 3: with substitute_path=None (default), the receiver must
+    get the sender's REAL decrypted audio, not substituted/garbled audio."""
+
+    def test_default_active_relay_forwards_unmodified_real_audio(self):
+        mode = MODE_HARDENED
+        receiver_port = _free_port()
+        relay_listen_port = _free_port()
+
+        receiver = VoiceLink("recv_e2e", "mitm", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        received = {}
+        done = threading.Event()
+
+        def _accept_and_receive():
+            receiver.listen_and_accept("127.0.0.1", receiver_port)
+            receiver.start_receiving(lambda pcm: (received.setdefault("pcm", pcm), done.set()))
+
+        t_recv = threading.Thread(target=_accept_and_receive, daemon=True)
+        t_recv.start()
+        import time
+        time.sleep(0.2)  # let the receiver's listen socket bind before the relay dials out to it
+
+        relay = ActiveKeySubRelay("127.0.0.1", receiver_port, relay_listen_port, mode,
+                                   on_event=lambda *_: None, on_fingerprint=lambda *_: True)
+        self.assertIsNone(relay.substitute_path)  # default: no substitution
+        t_relay = threading.Thread(target=relay.run, daemon=True)
+        t_relay.start()
+
+        sender = VoiceLink("send_e2e", "mitm", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        # give the relay a moment to start listening before the sender dials in
+        import time
+        time.sleep(0.5)
+        sender.connect_out("127.0.0.1", relay_listen_port)
+
+        original_pcm = os.urandom(CHUNK_BYTES * 2 + 37)
+        sender.send_message(original_pcm)
+
+        self.assertTrue(done.wait(timeout=10), "receiver never got the message through the active relay")
+        self.assertEqual(received["pcm"], original_pcm,
+                          "receiver must hear the sender's REAL voice unmodified by default")
+
+        sender.close()
+        receiver.close()
+        relay.close()
+
+
+class TestDecryptCapturedMessage(unittest.TestCase):
+    """Requirement 4: passive capture in insecure mode must yield the real
+    decrypted audio, not just statistics, by chaining key_exposure_scan +
+    brute_force_weak_pin + the real layered crypto's decrypt order."""
+
+    def _run_message_through_transparent_relay(self, mode, pcm):
+        receiver_port = _free_port()
+        relay_listen_port = _free_port()
+
+        relay = TransparentRelay(relay_listen_port, "127.0.0.1", receiver_port, on_event=lambda *_: None)
+        relay.capture_passive = True
+        t_relay = threading.Thread(target=relay.run_forever, daemon=True)
+        t_relay.start()
+
+        receiver = VoiceLink("recv_passive", "sender", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        received_done = threading.Event()
+        received = {}
+
+        def _accept_and_receive():
+            receiver.listen_and_accept("127.0.0.1", receiver_port)
+            receiver.start_receiving(lambda full: (received.setdefault("pcm", full), received_done.set()))
+
+        t_recv = threading.Thread(target=_accept_and_receive, daemon=True)
+        t_recv.start()
+
+        import time
+        time.sleep(0.5)
+        sender = VoiceLink("send_passive", "receiver", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        sender.connect_out("127.0.0.1", relay_listen_port)
+        sender.send_message(pcm)
+
+        self.assertTrue(received_done.wait(timeout=10), "message never arrived at the real receiver")
+        self.assertEqual(received["pcm"], pcm)  # sanity: the relay itself didn't corrupt anything
+
+        time.sleep(0.3)  # let the capture file flush the trailing END record
+        capture_path = relay._capture_path
+        sender.close()
+        receiver.close()
+        relay.stop()
+        return capture_path
+
+    def test_decrypts_exact_original_pcm_in_insecure_mode(self):
+        pcm = b"\x00\x00" + os.urandom(CHUNK_BYTES - 2)  # leading silence = the known-plaintext assumption
+        capture_path = self._run_message_through_transparent_relay(MODE_INSECURE, pcm)
+        try:
+            recovered = decrypt_captured_message(capture_path, direction="a2b")
+            self.assertIsNotNone(recovered, "should have decrypted real audio, not declined")
+            self.assertEqual(recovered, pcm, "must recover the EXACT original PCM bytes, not noise")
+        finally:
+            if os.path.exists(capture_path):
+                os.remove(capture_path)
+
+    def test_declines_in_hardened_mode(self):
+        pcm = b"\x00\x00" + os.urandom(CHUNK_BYTES - 2)
+        capture_path = self._run_message_through_transparent_relay(MODE_HARDENED, pcm)
+        try:
+            recovered = decrypt_captured_message(capture_path, direction="a2b")
+            self.assertIsNone(recovered, "hardened mode must decline, never produce garbage")
+        finally:
+            if os.path.exists(capture_path):
+                os.remove(capture_path)
 
 
 if __name__ == "__main__":
