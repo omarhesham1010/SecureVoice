@@ -1,0 +1,165 @@
+"""A full-duplex encrypted voice link over one TCP socket.
+
+Both the Sender laptop and the Receiver laptop use this exact same class --
+one of them calls connect_out(), the other calls listen_and_accept(), and
+after that both sides can send_message() and receive_forever() at the same
+time on two threads, which is what the rubric's "two directions" /
+full-duplex requirement means in practice. The MITM relay (net/relay_active)
+also uses two of these internally, one per real peer, which is what lets it
+fully terminate and re-originate the crypto on each side.
+"""
+import socket
+import threading
+import time
+
+from securevoice.config import PORT, CONNECT_TIMEOUT, MAX_MESSAGE_SECONDS
+from securevoice.crypto.layered import IntegrityError, ReplayError
+from securevoice.crypto import keys as keymod
+from securevoice.net.peer_session import PeerSession
+
+
+class VoiceLink:
+    def __init__(self, my_name: str, peer_name: str, mode: str, pin: str = "4821",
+                 on_fingerprint=None, on_event=print):
+        self.my_name = my_name
+        self.peer_name = peer_name
+        self.mode = mode
+        self.pin = pin
+        self.on_event = on_event          # on_event(level: str, message: str)
+        self._sock: socket.socket | None = None
+        self._listen_sock: socket.socket | None = None
+        self._recv_thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._send_lock = threading.Lock()
+
+        self.own_priv_key, self.own_pub_pem = keymod.load_or_create_identity(my_name)
+        kwargs = dict(
+            my_name=my_name, peer_name=peer_name, mode=mode, pin=pin,
+            own_priv_key=self.own_priv_key, own_pub_pem=self.own_pub_pem,
+        )
+        if on_fingerprint is not None:
+            kwargs["on_fingerprint"] = on_fingerprint
+        self.session = PeerSession(**kwargs)
+
+    # -- establishing the link -------------------------------------------
+    def connect_out(self, host: str, port: int = PORT) -> None:
+        self.on_event("INFO", f"connecting to {self.peer_name} at {host}:{port} ...")
+        s = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
+        self._sock = s
+        self.session.handshake_as_initiator(s)
+        self._after_handshake()
+
+    def listen_and_accept(self, bind_host: str = "0.0.0.0", port: int = PORT) -> None:
+        self.on_event("INFO", f"listening on {bind_host}:{port} for {self.peer_name} ...")
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((bind_host, port))
+        srv.listen(1)
+        self._listen_sock = srv
+        conn, addr = srv.accept()
+        self.on_event("INFO", f"{self.peer_name} connected from {addr[0]}:{addr[1]}")
+        self._sock = conn
+        self.session.handshake_as_responder(conn)
+        self._after_handshake()
+
+    def _after_handshake(self) -> None:
+        fp = self.session.peer_fingerprint
+        trusted = self.session.fingerprint_trusted
+        if trusted:
+            self.on_event("INFO", f"{self.peer_name} fingerprint OK: {fp}")
+        else:
+            self.on_event("WARNING", f"*** FINGERPRINT MISMATCH for {self.peer_name}: {fp} *** "
+                                      f"this usually means a man-in-the-middle swapped the key -- verify out of band!")
+
+    # -- sending ------------------------------------------------------------
+    def send_message(self, pcm_bytes: bytes) -> int:
+        from securevoice.audio_io import chunk_pcm
+        n = 0
+        with self._send_lock:
+            for piece in chunk_pcm(pcm_bytes):
+                self.session.send_chunk(self._sock, piece)
+                n += 1
+            self.session.send_end(self._sock, total_bytes=len(pcm_bytes))
+        self.on_event("INFO", f"sent 1 message ({n} chunks, {len(pcm_bytes)} bytes of audio) to {self.peer_name}")
+        return n
+
+    # -- receiving (background thread) ---------------------------------------
+    def start_receiving(self, on_message_pcm, on_live_chunk=None) -> None:
+        """on_message_pcm(pcm_bytes) is called once per complete message
+        (i.e. once an END marker is seen), with all accepted chunks
+        concatenated in order. If `on_live_chunk` is given, it is also
+        called immediately with every chunk's raw PCM as soon as it is
+        received (used by live-call mode for near-instant playback) --
+        both callbacks can coexist safely, each in addition to the other."""
+        def _loop():
+            buf = []
+            while not self._stop.is_set():
+                try:
+                    seq, pcm = self.session.recv_chunk(self._sock)
+                except (IntegrityError, ReplayError) as e:
+                    self.on_event("WARNING", f"ATTACK DETECTED and dropped ({type(e).__name__}): {e}")
+                    continue
+                except (ConnectionError, OSError):
+                    self.on_event("INFO", "connection closed")
+                    return
+                if seq == "END":
+                    if buf:
+                        full = b"".join(buf)
+                        total_bytes = pcm  # recv_chunk returns ("END", total_bytes)
+                        if isinstance(total_bytes, int) and 0 <= total_bytes <= len(full):
+                            full = full[:total_bytes]
+                        on_message_pcm(full)
+                        buf = []
+                    continue
+                if seq == "ERROR":
+                    self.on_event("WARNING", f"protocol error: {pcm}")
+                    continue
+                if on_live_chunk is not None:
+                    on_live_chunk(pcm)
+                buf.append(pcm)
+        self._recv_thread = threading.Thread(target=_loop, daemon=True)
+        self._recv_thread.start()
+
+    # -- live call sending (background thread) --------------------------------
+    def start_live_call_send(self, stop_event: threading.Event) -> threading.Thread:
+        """Starts a live microphone capture and streams chunks to the peer
+        in real time as they're captured, reusing the exact same per-chunk
+        send path (`self.session.send_chunk` under `self._send_lock`) that
+        `send_message` uses -- just invoked chunk-by-chunk live instead of
+        all at once from a pre-recorded buffer. Runs until `stop_event` is
+        set, then sends a single END marker and returns. Returns the
+        background thread so the caller (the GUI) can track/join it."""
+        from securevoice.audio_io import LiveMicStreamer
+
+        def _run():
+            mic = LiveMicStreamer()
+            total_bytes = 0
+
+            def _on_chunk(pcm_bytes: bytes) -> None:
+                nonlocal total_bytes
+                with self._send_lock:
+                    self.session.send_chunk(self._sock, pcm_bytes)
+                total_bytes += len(pcm_bytes)
+
+            mic.start(_on_chunk)
+            try:
+                while not stop_event.is_set():
+                    time.sleep(0.05)
+            finally:
+                mic.stop()
+                with self._send_lock:
+                    self.session.send_end(self._sock, total_bytes=total_bytes)
+                self.on_event("INFO", f"live call send ended ({total_bytes} bytes of audio) to {self.peer_name}")
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        return t
+
+    def close(self) -> None:
+        self._stop.set()
+        for s in (self._sock, self._listen_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass

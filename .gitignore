@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+identity/
+logs/*.log
+received/*.wav
+captures/*
+!captures/.gitkeep
+*.pkl

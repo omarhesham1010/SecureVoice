@@ -1,0 +1,3 @@
+pycryptodome>=3.20
+sounddevice>=0.4.6
+numpy>=1.26

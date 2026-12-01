@@ -1,0 +1,250 @@
+"""Microphone/speaker I/O using sounddevice (no PyAudio/portaudio compiler
+dependency needed -- it ships prebuilt wheels for Windows). Falls back to a
+synthetic tone and to a no-op player when no audio device is present, so
+the whole pipeline (and the automated tests) still run on a machine with
+no microphone, e.g. in CI or a headless VM.
+
+Audio format throughout: 16 kHz, mono, 16-bit signed PCM -- i.e. exactly
+the raw bytes that go into the encryption layers. WAV files (for saving a
+received message to disk for the UAT log) are plain PCM WAV, read/written
+with the stdlib `wave` module.
+"""
+import wave
+import io
+import queue
+import threading
+import time
+
+import numpy as np
+
+from securevoice.config import (
+    SAMPLE_RATE, SAMPLE_WIDTH, CHANNELS, CHUNK_BYTES, CHUNK_MS, MAX_MESSAGE_SECONDS,
+)
+
+try:
+    import sounddevice as sd
+    _HAVE_AUDIO = True
+except Exception:   # pragma: no cover - exercised only on machines without PortAudio
+    _HAVE_AUDIO = False
+
+
+def have_audio_device() -> bool:
+    if not _HAVE_AUDIO:
+        return False
+    try:
+        sd.query_devices()
+        return True
+    except Exception:
+        return False
+
+
+def record_pcm(max_seconds: float = MAX_MESSAGE_SECONDS, stop_event=None) -> bytes:
+    """Blocks while recording from the default microphone. If `stop_event`
+    (a threading.Event) is given, recording stops early when it is set
+    (used by the GUI's push-to-talk "Stop" button)."""
+    if not have_audio_device():
+        return _synthetic_tone_pcm(min(max_seconds, 2.0))
+
+    frames = []
+
+    def _cb(indata, _frames, _time, _status):
+        frames.append(indata.copy())
+
+    with sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="int16", callback=_cb):
+        start = time.time()
+        while time.time() - start < max_seconds:
+            if stop_event is not None and stop_event.is_set():
+                break
+            time.sleep(0.05)
+
+    if not frames:
+        return b""
+    audio = np.concatenate(frames, axis=0)
+    return audio.astype("<i2").tobytes()
+
+
+def play_pcm(pcm_bytes: bytes) -> None:
+    if not pcm_bytes:
+        return
+    if not have_audio_device():
+        return  # headless machine: nothing to play on, caller already logged it
+    audio = np.frombuffer(pcm_bytes, dtype="<i2")
+    sd.play(audio, samplerate=SAMPLE_RATE, blocking=False)
+
+
+def _synthetic_tone_pcm(seconds: float) -> bytes:
+    """Used only when there is no microphone (e.g. a lab VM): a short tone
+    so the rest of the pipeline (chunking/encryption/network) still has
+    real bytes to carry, for development/testing without hardware."""
+    n = int(SAMPLE_RATE * seconds)
+    t = np.linspace(0, seconds, n, endpoint=False)
+    tone = (np.sin(2 * np.pi * 440 * t) * 8000).astype("<i2")
+    return tone.tobytes()
+
+
+def chunk_pcm(pcm_bytes: bytes, chunk_size: int = CHUNK_BYTES):
+    """Yields fixed-size chunks; the last one is zero-padded to a full
+    chunk so every chunk is the same number of audio samples."""
+    for i in range(0, len(pcm_bytes), chunk_size):
+        piece = pcm_bytes[i:i + chunk_size]
+        if len(piece) < chunk_size:
+            piece = piece + b"\x00" * (chunk_size - len(piece))
+        yield piece
+
+
+def pcm_to_wav_bytes(pcm_bytes: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(CHANNELS)
+        w.setsampwidth(SAMPLE_WIDTH)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def save_wav(path: str, pcm_bytes: bytes) -> None:
+    with open(path, "wb") as f:
+        f.write(pcm_to_wav_bytes(pcm_bytes))
+
+
+def load_wav_pcm(path: str) -> bytes:
+    with wave.open(path, "rb") as w:
+        return w.readframes(w.getnframes())
+
+
+# -- Live call streaming -----------------------------------------------------
+# Number of samples in one CHUNK_MS chunk -- used as the InputStream's
+# blocksize so each callback invocation hands us exactly one full chunk's
+# worth of audio (CHUNK_BYTES bytes once converted to int16).
+_BLOCK_SAMPLES = SAMPLE_RATE * CHUNK_MS // 1000
+
+
+class LiveMicStreamer:
+    """Continuously captures microphone audio in CHUNK_MS-sized pieces and
+    hands each one to `on_chunk` as raw <i2 PCM bytes, in near-real-time.
+
+    The sounddevice audio callback must never block (no crypto/network I/O
+    in it), so it only pushes onto an internal queue; a separate plain
+    thread drains that queue and calls the real `on_chunk` there. On a
+    machine with no audio device, falls back to synthesizing a continuous
+    440Hz tone at the correct CHUNK_MS cadence on a plain thread, so the
+    rest of the pipeline is still exercisable without a microphone."""
+
+    def __init__(self):
+        self._stream = None
+        self._queue: "queue.Queue[bytes]" = queue.Queue()
+        self._drain_thread: threading.Thread | None = None
+        self._synthetic_thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._on_chunk = None
+
+    def start(self, on_chunk) -> None:
+        self._on_chunk = on_chunk
+        self._stop.clear()
+
+        if not have_audio_device():
+            self._synthetic_thread = threading.Thread(target=self._run_synthetic, daemon=True)
+            self._synthetic_thread.start()
+            return
+
+        def _audio_cb(indata, _frames, _time, _status):
+            # Runs on sounddevice's own audio thread -- must stay fast.
+            self._queue.put(indata.copy().astype("<i2").tobytes())
+
+        self._stream = sd.InputStream(
+            samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="int16",
+            blocksize=_BLOCK_SAMPLES, callback=_audio_cb,
+        )
+        self._stream.start()
+
+        self._drain_thread = threading.Thread(target=self._run_drain, daemon=True)
+        self._drain_thread.start()
+
+    def _run_drain(self) -> None:
+        while not self._stop.is_set():
+            try:
+                chunk = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self._on_chunk(chunk)
+
+    def _run_synthetic(self) -> None:
+        seconds_per_chunk = CHUNK_MS / 1000.0
+        while not self._stop.is_set():
+            start = time.time()
+            self._on_chunk(_synthetic_tone_pcm(seconds_per_chunk))
+            elapsed = time.time() - start
+            remaining = seconds_per_chunk - elapsed
+            if remaining > 0:
+                time.sleep(remaining)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        if self._drain_thread is not None:
+            self._drain_thread.join(timeout=1.0)
+            self._drain_thread = None
+        if self._synthetic_thread is not None:
+            self._synthetic_thread.join(timeout=1.0)
+            self._synthetic_thread = None
+
+
+class LiveSpeakerStreamer:
+    """Continuous playback sink for a live call: `push(pcm_bytes)` feeds
+    received chunks in; an output-stream callback plays them back-to-back,
+    writing silence on underrun (rather than blocking) since jitter over a
+    real network link is expected. On a machine with no audio device this
+    is a no-op sink -- pushed chunks are simply dropped -- so the rest of
+    the pipeline keeps running without a speaker."""
+
+    def __init__(self):
+        self._stream = None
+        self._queue: "queue.Queue[bytes]" = queue.Queue()
+
+    def start(self) -> None:
+        if not have_audio_device():
+            return  # no-op sink: push() will just drop chunks
+
+        def _audio_cb(outdata, frames, _time, _status):
+            try:
+                chunk = self._queue.get_nowait()
+            except queue.Empty:
+                outdata[:] = 0
+                return
+            audio = np.frombuffer(chunk, dtype="<i2")
+            n = min(len(audio), frames)
+            outdata[:n, 0] = audio[:n]
+            if n < frames:
+                outdata[n:, 0] = 0
+
+        self._stream = sd.OutputStream(
+            samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="int16",
+            blocksize=_BLOCK_SAMPLES, callback=_audio_cb,
+        )
+        self._stream.start()
+
+    def push(self, pcm_bytes: bytes) -> None:
+        if self._stream is None:
+            return  # no audio device: drop silently, pipeline still runs
+        self._queue.put(pcm_bytes)
+
+    def stop(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        # drain any leftover queued chunks
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
