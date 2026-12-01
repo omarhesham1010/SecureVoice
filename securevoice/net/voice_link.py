@@ -56,11 +56,34 @@ class VoiceLink:
         srv.bind((bind_host, port))
         srv.listen(1)
         self._listen_sock = srv
-        conn, addr = srv.accept()
-        self.on_event("INFO", f"{self.peer_name} connected from {addr[0]}:{addr[1]}")
-        self._sock = conn
-        self.session.handshake_as_responder(conn)
-        self._after_handshake()
+        # A stray TCP connect that never completes the handshake (a port
+        # scan, a health-check probe, a peer discovery sweep) must not kill
+        # the whole listener -- only a connection that actually completes
+        # the handshake counts as "the real peer". Keep accepting until
+        # one does, or until close() stops us.
+        while not self._stop.is_set():
+            try:
+                conn, addr = srv.accept()
+            except OSError:
+                if self._stop.is_set():
+                    return
+                raise
+            try:
+                self.on_event("INFO", f"connection from {addr[0]}:{addr[1]}, attempting handshake ...")
+                self.session.handshake_as_responder(conn)
+            except (ConnectionError, OSError, EOFError) as e:
+                self.on_event("WARNING", f"handshake with {addr[0]}:{addr[1]} did not complete "
+                                          f"({type(e).__name__}) -- probably a probe/scan, not a real peer; "
+                                          f"still listening ...")
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            self.on_event("INFO", f"{self.peer_name} connected from {addr[0]}:{addr[1]}")
+            self._sock = conn
+            self._after_handshake()
+            return
 
     def _after_handshake(self) -> None:
         fp = self.session.peer_fingerprint
