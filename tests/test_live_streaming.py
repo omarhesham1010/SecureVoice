@@ -2,11 +2,13 @@
 VoiceLink's live-call send/receive path), plus a regression check that
 voice-message mode still works unchanged after the live-call additions."""
 import os
+import queue
 import socket
 import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -22,11 +24,12 @@ def _always_trust(_name, _fp):
     return True
 
 
+@patch("securevoice.audio_io.have_audio_device", return_value=False)
 class TestLiveMicStreamer(unittest.TestCase):
     """Exercised on a machine with no audio device, via the synthetic-tone
     fallback -- CI-safe, no microphone needed."""
 
-    def test_synthetic_chunks_have_correct_size_and_cadence(self):
+    def test_synthetic_chunks_have_correct_size_and_cadence(self, _have_audio):
         mic = audio_io.LiveMicStreamer()
         received = []
         lock = threading.Lock()
@@ -54,11 +57,12 @@ class TestLiveMicStreamer(unittest.TestCase):
                              "chunks arrived far slower than the expected cadence")
 
 
+@patch("securevoice.audio_io.have_audio_device", return_value=False)
 class TestLiveSpeakerStreamer(unittest.TestCase):
     """No audio device -> no-op sink. push()/start()/stop() must not raise
     and must not hang, which is the behavior this test guards."""
 
-    def test_no_device_push_and_stop_do_not_raise(self):
+    def test_no_device_push_and_stop_do_not_raise(self, _have_audio):
         speaker = audio_io.LiveSpeakerStreamer()
         speaker.start()
         for _ in range(5):
@@ -165,31 +169,32 @@ class TestLiveCallLoopback(unittest.TestCase):
         t_accept.join(timeout=5)
         srv.close()
 
-        received_chunks = []
-        lock = threading.Lock()
+        self.addCleanup(sender.close)
+        self.addCleanup(receiver.close)
+        self.assertTrue(accepted.get("done"))
+        self.assertIsNone(sender._sock.gettimeout())
+        closed = threading.Event()
+        incoming = queue.Queue()
+        outgoing = queue.Queue()
+        sender.start_receiving(None, incoming.put, on_closed=closed.set)
+        receiver.start_receiving(None, outgoing.put)
 
-        def _on_live_chunk(pcm):
-            with lock:
-                received_chunks.append(pcm)
-
-        receiver.start_receiving(lambda _full: None, on_live_chunk=_on_live_chunk)
-
-        stop_event = threading.Event()
-        send_thread = sender.start_live_call_send(stop_event)
-
-        # Let a few synthetic chunks flow (no mic on CI -> synthetic tone,
-        # which cadences at CHUNK_MS already, so this window is enough).
-        time.sleep(1.2)
-        stop_event.set()
-        send_thread.join(timeout=5)
-        self.assertFalse(send_thread.is_alive(), "live call send thread did not stop cleanly")
-
-        time.sleep(0.3)  # let the last chunks/END drain through the receiver
-        with lock:
-            chunks = list(received_chunks)
-
-        sender.close()
+        stop_sender = threading.Event()
+        stop_receiver = threading.Event()
+        with patch("securevoice.audio_io.have_audio_device", return_value=False):
+            tx = sender.start_live_call_send(stop_sender)
+            rx = receiver.start_live_call_send(stop_receiver)
+            try:
+                chunks = [channel.get(timeout=5) for channel in (outgoing, incoming) for _ in range(2)]
+            finally:
+                stop_sender.set()
+                stop_receiver.set()
+                tx.join(timeout=5)
+                rx.join(timeout=5)
+        self.assertFalse(tx.is_alive())
+        self.assertFalse(rx.is_alive())
         receiver.close()
+        self.assertTrue(closed.wait(timeout=5))
         return chunks
 
     def test_live_call_hardened_mode(self):

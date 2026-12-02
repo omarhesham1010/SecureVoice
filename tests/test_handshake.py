@@ -4,6 +4,7 @@ exact send_msg/recv_msg + PeerSession code the live demo uses -- just
 without needing two separate laptops."""
 import os
 import socket
+import struct
 import sys
 import threading
 import unittest
@@ -13,7 +14,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from Crypto.PublicKey import RSA
 
 from securevoice.config import MODE_HARDENED, MODE_INSECURE
-from securevoice.net.framing import send_msg, recv_msg
+from securevoice.crypto.layered import IntegrityError, ReplayError
+from securevoice.net.framing import MAX_FRAME_BYTES, ProtocolError, send_msg, recv_msg
+from securevoice.crypto.keys import fingerprint_of_pem
 from securevoice.net.peer_session import PeerSession
 
 
@@ -28,6 +31,13 @@ def _always_trust(_name, _fp):
 
 
 class TestFraming(unittest.TestCase):
+    def test_rejects_oversized_frame_before_reading_body(self):
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            receiver.settimeout(1)
+            sender.sendall(struct.pack(">I", MAX_FRAME_BYTES + 1))
+            with self.assertRaisesRegex(ProtocolError, "frame length"):
+                recv_msg(receiver)
     def test_send_recv_roundtrip(self):
         a, b = socket.socketpair()
         try:
@@ -49,6 +59,17 @@ class TestFraming(unittest.TestCase):
 
 
 class TestHandshakeAndAudioStream(unittest.TestCase):
+    def test_rejects_fingerprint_inconsistent_with_public_key(self):
+        local, remote = socket.socketpair()
+        private_key, public_key = _fresh_identity()
+        session = PeerSession("alice", "bob", MODE_HARDENED, private_key, public_key,
+                              on_fingerprint=lambda *_: self.fail("called trust callback for invalid HELLO"))
+        with local, remote:
+            local.settimeout(1)
+            send_msg(remote, {"type": "HELLO", "pubkey": public_key, "fp": "invalid"})
+            with self.assertRaisesRegex(ProtocolError, "does not match its public key"):
+                session.handshake_as_responder(local)
+
     def _run_pair(self, mode, pin="4821"):
         sock_a, sock_b = socket.socketpair()
         alice_priv, alice_pub = _fresh_identity()
@@ -104,7 +125,7 @@ class TestHandshakeAndAudioStream(unittest.TestCase):
         finally:
             sock_a.close(); sock_b.close()
 
-    def test_mismatched_fingerprint_callback_is_invoked(self):
+    def test_rejected_fingerprint_aborts_handshake(self):
         sock_a, sock_b = socket.socketpair()
         alice_priv, alice_pub = _fresh_identity()
         bob_priv, bob_pub = _fresh_identity()
@@ -118,14 +139,30 @@ class TestHandshakeAndAudioStream(unittest.TestCase):
         session_a = PeerSession("alice", "bob", MODE_HARDENED, alice_priv, alice_pub, on_fingerprint=_always_trust)
         session_b = PeerSession("bob", "alice", MODE_HARDENED, bob_priv, bob_pub, on_fingerprint=_capture)
 
-        t = threading.Thread(target=session_a.handshake_as_initiator, args=(sock_a,))
-        t.start()
-        session_b.handshake_as_responder(sock_b)
-        t.join()
+        with sock_a, sock_b:
+            t = threading.Thread(target=session_a.handshake_as_initiator, args=(sock_a,))
+            t.start()
+            try:
+                with self.assertRaisesRegex(ProtocolError, "fingerprint was rejected"):
+                    session_b.handshake_as_responder(sock_b)
+            finally:
+                t.join(timeout=5)
+            self.assertEqual(seen, {"name": "alice", "fp": fingerprint_of_pem(alice_pub)})
+            self.assertIsNone(session_b.keys)
 
-        self.assertEqual(seen["name"], "alice")
-        self.assertFalse(session_b.fingerprint_trusted)
-        sock_a.close(); sock_b.close()
+    def test_hardened_end_is_authenticated_and_replay_checked(self):
+        sender, receiver, tx, rx, _ = self._run_pair(MODE_HARDENED)
+        with sender, receiver:
+            tx.send_end(sender, total_bytes=6400)
+            end = recv_msg(receiver)
+            send_msg(sender, dict(end, len=0))
+            with self.assertRaises(IntegrityError):
+                rx.recv_chunk(receiver)
+            send_msg(sender, end)
+            self.assertEqual(rx.recv_chunk(receiver), ("END", 6400))
+            send_msg(sender, end)
+            with self.assertRaises(ReplayError):
+                rx.recv_chunk(receiver)
 
 
 if __name__ == "__main__":

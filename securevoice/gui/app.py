@@ -9,6 +9,7 @@ bullets. A fourth tab is a small sandbox for the five bonus classical
 ciphers (securevoice/crypto/classical.py), independent of any role.
 """
 import os
+from collections import deque
 import queue
 import threading
 import time
@@ -18,7 +19,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from securevoice import audio_io
 from securevoice.attacks import bruteforce, passive as passive_mod
 from securevoice.config import (
-    CAPTURE_DIR, MAX_MESSAGE_SECONDS, MODE_HARDENED, MODE_INSECURE, PORT, RECEIVED_DIR,
+    CAPTURE_DIR, CHUNK_MS, MAX_MESSAGE_SECONDS, MODE_HARDENED, MODE_INSECURE, PORT, RECEIVED_DIR,
 )
 from securevoice.crypto import keys as keymod
 from securevoice.crypto.classical import CLASSICAL_CIPHERS
@@ -211,7 +212,8 @@ class SecureVoiceApp(tk.Tk):
         ttk.Label(btn_row, textvariable=self.audio_mode_hint_var, foreground=GREY).pack(side="left")
 
         self._live_speaker = None
-        self._live_recv_buf = []
+        self._live_recv_buf = deque(maxlen=MAX_MESSAGE_SECONDS * 1000 // CHUNK_MS)
+        self._live_audio_lock = threading.Lock()
 
         history_frame = ttk.LabelFrame(self.call_tab, text="Received messages (play again anytime)",
                                         style="Card.TLabelframe", padding=10)
@@ -319,8 +321,7 @@ class SecureVoiceApp(tk.Tk):
 
     # -- MITM tab -----------------------------------------------------------
     def _build_mitm_tab(self):
-        step0 = ttk.LabelFrame(self.mitm_tab, text="Step 0: Join the target network "
-                                                     "(required before relay settings unlock)",
+        step0 = ttk.LabelFrame(self.mitm_tab, text="Step 0: Wi-Fi password simulation",
                                 style="Card.TLabelframe", padding=10)
         step0.pack(fill="x", pady=(0, 10))
         pad = dict(padx=(0, 10), pady=4)
@@ -329,10 +330,10 @@ class SecureVoiceApp(tk.Tk):
         ttk.Checkbutton(step0, text="Skip (demo already knows the IP)", variable=self.wifi_skip_var,
                          command=self._on_wifi_skip_toggle).grid(row=0, column=0, columnspan=3, sticky="w")
 
-        self.wifi_crack_btn = ttk.Button(step0, text="\U0001F513  Crack network password (brute-force)",
+        self.wifi_crack_btn = ttk.Button(step0, text="Run offline password simulation",
                                           command=self._run_wifi_bruteforce)
         self.wifi_crack_btn.grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(6, 2))
-        self.wifi_status_var = tk.StringVar(value="network not joined yet -- relay settings are locked")
+        self.wifi_status_var = tk.StringVar(value="simulation pending")
         tk.Label(step0, textvariable=self.wifi_status_var, font=("Consolas", 9),
                  bg=PANEL_BG, fg=GREY).grid(row=1, column=1, columnspan=3, sticky="w")
 
@@ -345,11 +346,8 @@ class SecureVoiceApp(tk.Tk):
         self.wifi_peers_combo.grid(row=2, column=1, sticky="w")
         self.wifi_peers_combo.bind("<<ComboboxSelected>>", self._on_peer_selected)
 
-        ttk.Label(step0, text="Classroom simplification: the simulated network password is an 8-digit numeric "
-                               "string and \"joining\" is a plain string check (see "
-                               "attacks/wifi_bruteforce.py) -- this is NOT a real WPA2/WPA3 handshake crack, "
-                               "which needs different tooling/hardware entirely and is out of scope; report it "
-                               "honestly as \"we brute-forced the demo's simulated network password\".",
+        ttk.Label(step0, text="The simulation compares eight-digit guesses locally. Use Windows Wi-Fi "
+                               "settings to connect to the demo network with its known password.",
                   foreground=GREY, wraplength=820, justify="left").grid(
             row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
@@ -528,11 +526,11 @@ class SecureVoiceApp(tk.Tk):
             self._unlock_relay_settings(True)
         elif not self._network_joined:
             self._unlock_relay_settings(False)
-            self.wifi_status_var.set("network not joined yet -- relay settings are locked")
+            self.wifi_status_var.set("simulation pending")
 
     def _run_wifi_bruteforce(self) -> None:
         self.wifi_crack_btn.state(["disabled"])
-        self.wifi_status_var.set("cracking network password ...")
+        self.wifi_status_var.set("running offline password simulation ...")
         self._wifi_stop_event = threading.Event()
 
         def _on_progress(attempts, elapsed, candidate):
@@ -554,13 +552,12 @@ class SecureVoiceApp(tk.Tk):
             return
         self._network_joined = True
         self.wifi_status_var.set(
-            f"✓ network joined -- password={result.password!r}  "
+            f"✓ simulated password found: {result.password!r}  "
             f"({result.attempts:,} attempts, {result.seconds:.2f}s, "
             f"{result.attempts_per_second:,.0f} attempts/sec)")
-        self.log("WARNING", f"ACTIVE/PASSIVE PREP: brute-forced the simulated network password "
+        self.log("INFO", f"Found the simulated network password "
                              f"{result.password!r} in {result.seconds:.2f}s "
-                             f"({result.attempts_per_second:,.0f} attempts/sec) -- classroom simplification, "
-                             f"NOT a real WPA2/WPA3 crack (see attacks/wifi_bruteforce.py)")
+                             f"({result.attempts_per_second:,.0f} attempts/sec)")
         self.wifi_discover_btn.state(["!disabled"])
 
     def _run_discovery(self) -> None:
@@ -917,16 +914,15 @@ class SecureVoiceApp(tk.Tk):
             self._lock_connection_controls(False)
             return
         host = self.host_var.get()
+        link = self.link
 
         def _go():
             try:
-                self.link.connect_out(host, port)
-                self.link.start_receiving(self._on_message_received, on_live_chunk=self._on_live_chunk_received)
-                self.after(0, lambda: self._set_status("connected"))
+                link.connect_out(host, port)
+                self.after(0, self._start_link_audio, link)
             except Exception as e:
                 self.log("WARNING", f"connect failed: {e}")
-                self.after(0, lambda: self._set_status("error"))
-                self.after(0, lambda: self._lock_connection_controls(False))
+                self.after(0, self._finish_link, link, "error")
 
         threading.Thread(target=_go, daemon=True).start()
 
@@ -947,23 +943,41 @@ class SecureVoiceApp(tk.Tk):
             self._lock_connection_controls(False)
             return
 
+        link = self.link
+
         def _go():
             try:
-                self.link.listen_and_accept("0.0.0.0", port)
-                self.link.start_receiving(self._on_message_received, on_live_chunk=self._on_live_chunk_received)
-                self.after(0, lambda: self._set_status("connected"))
+                link.listen_and_accept("0.0.0.0", port)
+                self.after(0, self._start_link_audio, link)
             except Exception as e:
                 self.log("WARNING", f"listen failed: {e}")
-                self.after(0, lambda: self._set_status("error"))
-                self.after(0, lambda: self._lock_connection_controls(False))
+                self.after(0, self._finish_link, link, "error")
 
         threading.Thread(target=_go, daemon=True).start()
 
+    def _start_link_audio(self, link):
+        if self.link is not link:
+            return
+        self._set_status("connected")
+        live = self.call_mode_var.get() == "live"
+        link.start_receiving(
+            None if live else self._on_message_received,
+            on_live_chunk=(lambda pcm: self._on_live_chunk_received(link, pcm)) if live else None,
+            on_closed=lambda: self.after(0, self._finish_link, link, "idle"),
+        )
+
+    def _finish_link(self, link, status):
+        if self.link is link:
+            self._disconnect()
+            self._set_status(status)
+
     def _disconnect(self):
+        self._stop_record.set()
         if self.link is not None:
             self.link.close()
             self.link = None
-        self._stop_live_speaker(save_history=True)
+        with self._live_audio_lock:
+            self._stop_live_speaker(save_history=True)
         self._set_status("idle")
         self._lock_connection_controls(False)
         self.fp_var.set("(not connected yet)")
@@ -976,32 +990,30 @@ class SecureVoiceApp(tk.Tk):
         audio_io.play_pcm(pcm)
         self.after(0, self._refresh_history)
 
-    def _on_live_chunk_received(self, pcm_chunk: bytes) -> None:
-        # Live-call mode only: never log/save per-chunk (would flood the
-        # log during a call) -- just play it immediately and buffer it for
-        # an optional single history .wav once the call ends.
-        if self._live_speaker is None:
-            self._live_speaker = audio_io.LiveSpeakerStreamer()
-            self._live_speaker.start()
-            self._live_recv_buf = []
-            self.log("INFO", "live call: receiving started")
-        self._live_speaker.push(pcm_chunk)
-        self._live_recv_buf.append(pcm_chunk)
+    def _on_live_chunk_received(self, link, pcm_chunk: bytes) -> None:
+        with self._live_audio_lock:
+            if self.link is not link:
+                return
+            if self._live_speaker is None:
+                self._live_speaker = audio_io.LiveSpeakerStreamer()
+                self._live_speaker.start()
+                self.log("INFO", "live call: receiving started")
+            self._live_speaker.push(pcm_chunk)
+            self._live_recv_buf.append(pcm_chunk)
 
     def _stop_live_speaker(self, save_history: bool = False) -> None:
         if self._live_speaker is None:
             return
         self._live_speaker.stop()
         self._live_speaker = None
-        buf = self._live_recv_buf
-        self._live_recv_buf = []
         self.log("INFO", "live call: receiving ended")
-        if save_history and buf:
-            full = b"".join(buf)
+        if save_history and self._live_recv_buf:
+            full = b"".join(self._live_recv_buf)
             path = os.path.join(RECEIVED_DIR, f"livecall_{time.strftime('%Y%m%d_%H%M%S')}.wav")
             audio_io.save_wav(path, full)
             self.log("INFO", f"saved live call audio ({len(full)} bytes) -> {path}")
             self.after(0, self._refresh_history)
+        self._live_recv_buf.clear()
 
     def _refresh_history(self) -> None:
         self.history_list.delete(0, "end")
@@ -1031,47 +1043,51 @@ class SecureVoiceApp(tk.Tk):
     # ------------------------------------------------------------------ recording
     def _toggle_record(self):
         if not self.recording:
-            if self.link is None:
+            if self.link is None or self.chip_var.get() != "checkpoint: connected":
                 messagebox.showinfo("Not connected", "Connect/listen first (see the Voice Call tab).")
                 return
             self.recording = True
             self._record_started_at = time.time()
-            self._stop_record.clear()
+            self._stop_record = threading.Event()
+            link, stop_record = self.link, self._stop_record
             if self.call_mode_var.get() == "live":
                 self.record_btn.configure(text="☎  End call")
                 self._set_status("recording")
-                self._start_live_call()
+                self._start_live_call(link, stop_record)
             else:
                 self.record_btn.configure(text="■  Stop && send")
                 self._set_status("recording")
-                threading.Thread(target=self._record_and_send, daemon=True).start()
+                threading.Thread(target=self._record_and_send, args=(link, stop_record), daemon=True).start()
         else:
             self._stop_record.set()
 
-    def _record_and_send(self):
-        pcm = audio_io.record_pcm(MAX_MESSAGE_SECONDS, stop_event=self._stop_record)
-        self.recording = False
-        self.after(0, lambda: self.record_btn.configure(text="●  Start recording"))
-        self.after(0, lambda: self._set_status("sending"))
-        self.log("INFO", f"recorded {len(pcm)} bytes, sending to {self.link.peer_name} ...")
+    def _record_and_send(self, link, stop_record):
         try:
-            self.link.send_message(pcm)
+            pcm = audio_io.record_pcm(MAX_MESSAGE_SECONDS, stop_event=stop_record)
+            if self.link is link:
+                link.send_message(pcm)
         except Exception as e:
-            self.log("WARNING", f"send failed: {e}")
-        self.after(0, lambda: self._set_status("connected"))
+            self.log("WARNING", f"record/send failed: {e}")
+        finally:
+            self.after(0, self._finish_recording, link, stop_record)
 
-    def _start_live_call(self):
-        self.log("INFO", f"live call: sending started to {self.link.peer_name} ...")
+    def _start_live_call(self, link, stop_record):
+        self.log("INFO", f"live call: sending started to {link.peer_name} ...")
 
         def _run():
-            thread = self.link.start_live_call_send(self._stop_record)
+            thread = link.start_live_call_send(stop_record)
             thread.join()
-            self.recording = False
-            self.after(0, lambda: self.record_btn.configure(
-                text="\U0001F4DE  Start call" if self.call_mode_var.get() == "live" else "●  Start recording"))
-            self.after(0, lambda: self._set_status("connected"))
+            self.after(0, self._finish_recording, link, stop_record)
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def _finish_recording(self, link, stop_record):
+        if self._stop_record is not stop_record:
+            return
+        self.recording = False
+        self._on_call_mode_change()
+        if self.link is link:
+            self._set_status("connected")
 
     # ------------------------------------------------------------------ MITM
     def _start_mitm(self):

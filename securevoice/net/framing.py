@@ -21,7 +21,9 @@ def b64e(data: bytes) -> str:
 
 
 def b64d(data: str) -> bytes:
-    return base64.b64decode(data.encode("ascii"))
+    if not isinstance(data, str):
+        raise ProtocolError("expected a base64 string")
+    return base64.b64decode(data, validate=True)
 
 
 def send_msg(sock: socket.socket, msg: dict) -> None:
@@ -39,8 +41,23 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+MAX_FRAME_BYTES = 64 * 1024
+
+
+class ProtocolError(ConnectionError):
+    pass
+
+
 def recv_msg(sock: socket.socket) -> dict:
     header = _recv_exact(sock, 4)
     (length,) = struct.unpack(">I", header)
+    if not 0 < length <= MAX_FRAME_BYTES:
+        raise ProtocolError("invalid frame length")
     payload = _recv_exact(sock, length)
-    return json.loads(payload.decode("utf-8"))
+    try:
+        message = json.loads(payload.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ProtocolError("invalid JSON frame") from exc
+    if not isinstance(message, dict) or not isinstance(message.get("type"), str):
+        raise ProtocolError("invalid message envelope")
+    return message

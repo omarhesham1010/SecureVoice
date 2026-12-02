@@ -29,15 +29,17 @@ Handshake, insecure mode (on purpose -- see crypto/kdf.py):
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 import socket
+import hmac
+import json
 
-from securevoice.config import MODE_HARDENED, MODE_INSECURE
+from securevoice.config import CHUNK_BYTES, MODE_HARDENED
 from securevoice.crypto import keys as keymod
 from securevoice.crypto import kdf
 from securevoice.crypto.layered import (
-    SessionKeys, EncryptedChunk, encrypt_chunk, decrypt_chunk,
+    SessionKeys, EncryptedChunk, IntegrityError, ReplayError, encrypt_chunk, decrypt_chunk,
     rsa_wrap, rsa_unwrap, rsa_sign, rsa_verify,
 )
-from securevoice.net.framing import send_msg, recv_msg, b64e, b64d
+from securevoice.net.framing import ProtocolError, send_msg, recv_msg, b64e, b64d
 
 FingerprintCallback = Callable[[str, str], bool]  # (peer_name, fingerprint) -> trusted?
 
@@ -66,18 +68,26 @@ class PeerSession:
     keys: Optional[SessionKeys] = field(default=None, init=False)
     send_seq: int = field(default=0, init=False)
     last_recv_seq: int = field(default=-1, init=False)
+    _initiator: bool = field(default=False, init=False)
 
     # -- handshake ------------------------------------------------------
     def _exchange_hello(self, sock: socket.socket) -> None:
         my_fp = keymod.fingerprint_of_pem(self.own_pub_pem)
         send_msg(sock, {"type": "HELLO", "name": self.my_name, "pubkey": self.own_pub_pem, "fp": my_fp})
         hello = recv_msg(sock)
-        assert hello["type"] == "HELLO"
+        if hello["type"] != "HELLO" or not isinstance(hello.get("pubkey"), str):
+            raise ProtocolError("invalid HELLO")
         self.peer_pub_pem = hello["pubkey"]
-        self.peer_fingerprint = hello["fp"]
-        self.fingerprint_trusted = self.on_fingerprint(self.peer_name, self.peer_fingerprint)
+        self.peer_fingerprint = keymod.fingerprint_of_pem(self.peer_pub_pem)
+        if self.mode == MODE_HARDENED:
+            if hello.get("fp") != self.peer_fingerprint:
+                raise ProtocolError("peer fingerprint does not match its public key")
+            self.fingerprint_trusted = self.on_fingerprint(self.peer_name, self.peer_fingerprint)
+            if not self.fingerprint_trusted:
+                raise ProtocolError("peer fingerprint was rejected")
 
     def handshake_as_initiator(self, sock: socket.socket) -> SessionKeys:
+        self._initiator = True
         self._exchange_hello(sock)
         if self.mode == MODE_HARDENED:
             bundle = kdf.random_session_keys()
@@ -86,7 +96,6 @@ class PeerSession:
                 "des_key": b64e(bundle["des_key"]),
                 "hmac_key": b64e(bundle["hmac_key"]),
             }
-            import json
             bundle_bytes = json.dumps(bundle_json).encode()
             wrapped = rsa_wrap(bundle_bytes, self.peer_pub_pem)
             sig = rsa_sign(wrapped, self.own_priv_key)
@@ -102,13 +111,13 @@ class PeerSession:
     def handshake_as_responder(self, sock: socket.socket) -> SessionKeys:
         self._exchange_hello(sock)
         msg = recv_msg(sock)
-        assert msg["type"] == "KEYX"
-        if msg["mode"] == MODE_HARDENED:
+        if msg["type"] != "KEYX" or msg.get("mode") != self.mode:
+            raise ProtocolError("peers must use the same security mode")
+        if self.mode == MODE_HARDENED:
             wrapped = b64d(msg["wrapped"])
             sig = b64d(msg["sig"])
             if not rsa_verify(wrapped, sig, self.peer_pub_pem):
                 raise ValueError("RSA-PSS signature on the key bundle did not verify")
-            import json
             bundle_bytes = rsa_unwrap(wrapped, self.own_priv_key)
             bundle_json = json.loads(bundle_bytes.decode())
             self.keys = SessionKeys(b64d(bundle_json["aes_key"]), b64d(bundle_json["des_key"]), b64d(bundle_json["hmac_key"]))
@@ -139,6 +148,16 @@ class PeerSession:
         chunk before it was encrypted (see audio_io.chunk_pcm)."""
         msg = recv_msg(sock)
         if msg["type"] == "END":
+            if self.mode == MODE_HARDENED:
+                seq, total, mac = msg.get("seq"), msg.get("len"), msg.get("mac")
+                if (type(seq) is not int or not 0 <= seq < 2**64
+                        or (total is not None and (type(total) is not int or total < 0))
+                        or not isinstance(mac, str) or not mac.isascii()
+                        or not hmac.compare_digest(mac, self._end_mac(seq, total, sending=False))):
+                    raise IntegrityError("invalid authenticated END")
+                if seq <= self.last_recv_seq:
+                    raise ReplayError("replayed END")
+                self.last_recv_seq = seq
             return "END", msg.get("len")
         if msg["type"] != "CHUNK":
             return "ERROR", f"unexpected message type {msg['type']}"
@@ -148,9 +167,28 @@ class PeerSession:
             iv_aes=b64d(msg["iv_aes"]) if msg.get("iv_aes") else None,
             mac=b64d(msg["mac"]) if msg.get("mac") else None,
         )
+        if (type(chunk.seq) is not int or not 0 <= chunk.seq < 2**64
+                or not 0 < len(chunk.ct) <= CHUNK_BYTES + 32):
+            raise ProtocolError("invalid audio chunk")
+        if self.mode == MODE_HARDENED and (
+                len(chunk.mac or b"") != 32 or len(chunk.iv_des or b"") != 8
+                or len(chunk.iv_aes or b"") != 16):
+            raise IntegrityError("invalid audio authentication fields")
         pcm = decrypt_chunk(self.keys, chunk, self.mode, self.last_recv_seq)
+        if not 0 < len(pcm) <= CHUNK_BYTES or len(pcm) % 2:
+            raise ProtocolError("invalid PCM size")
         self.last_recv_seq = chunk.seq
         return chunk.seq, pcm
 
     def send_end(self, sock: socket.socket, total_bytes: int | None = None) -> None:
-        send_msg(sock, {"type": "END", "len": total_bytes})
+        msg = {"type": "END", "len": total_bytes}
+        if self.mode == MODE_HARDENED:
+            seq = self.send_seq
+            self.send_seq += 1
+            msg.update(seq=seq, mac=self._end_mac(seq, total_bytes, sending=True))
+        send_msg(sock, msg)
+
+    def _end_mac(self, seq: int, total_bytes: int | None, *, sending: bool) -> str:
+        direction = "initiator" if self._initiator == sending else "responder"
+        payload = f"{direction}:{seq}:{total_bytes}".encode("ascii")
+        return hmac.new(self.keys.hmac_key, b"SecureVoice END\x00" + payload, "sha256").hexdigest()

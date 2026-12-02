@@ -56,7 +56,8 @@ requirements.txt           pycryptodome, sounddevice, numpy
 
 ## 2. One-time setup (every laptop, including the guest's)
 
-1. Install Python 3.11 or 3.12 from python.org (check "Add to PATH").
+1. Install Python 3.12 from python.org (check "Add to PATH"). The minimum
+   supported version is Python 3.10.
    Avoid 3.13+/3.14 for now — `sounddevice` wheels sometimes lag behind.
 2. Copy this whole `SecureVoice` folder to the laptop (USB stick / zip is fine).
 3. Double-click **`setup.bat`**. It creates `.venv` and installs the 3
@@ -108,8 +109,8 @@ it on screen). Steps, direct link:
 
 1. **Receiver**: pick Mode (hardened/insecure), click **Listen**.
 2. **Sender**: same Mode, type Receiver's IP, click **Connect**.
-   - Both sides log the peer's fingerprint and, in hardened mode, run the
-     RSA-OAEP + RSA-PSS key exchange; in insecure mode they derive the
+   - In hardened mode both sides check the peer's fingerprint and run the
+     RSA-OAEP + RSA-PSS key exchange. In insecure mode they derive the
      DES key from the shared PIN field (both sides must use the *same*
      PIN — that is the "pre-shared secret" the course's setup guide
      mentions) and the AES key travels in the clear.
@@ -118,6 +119,11 @@ it on screen). Steps, direct link:
    a copy under `received/`.
 4. Do it from the Receiver side too (same two buttons) — that is the
    "two directions" requirement.
+
+For a direct live call, select **Live Call** on both endpoints before
+connecting and click **Start call** on each end to stream both microphones.
+**End call** stops your microphone stream. **Disconnect** closes the link
+and stops playback on both endpoints.
 
 With the MITM in the path, do the same from A and B, but first on **M**
 pick a relay type and attack toggles, then click **Start relay**:
@@ -162,11 +168,21 @@ touching the real laptops.
 
 ## 6. Two modes, on purpose
 
+Update both endpoints before testing Hardened mode. Its audio end marker
+now carries an authentication tag and sequence number. Select the same
+security mode and audio mode on both laptops before connecting.
+
+Live playback continues throughout the call. The GUI keeps the most recent
+60 seconds of incoming audio for the history file it writes on disconnect.
+
+The MITM tab's Wi-Fi password simulation compares eight-digit guesses
+locally. Join the demo network through Windows using its known password.
+
 | | **insecure** | **hardened** |
 |---|---|---|
 | Block mode | ECB (same plaintext block -> same ciphertext, every time) | CBC with a fresh random IV per chunk |
 | Key exchange | AES key sent **unwrapped**, DES key = SHA-1(4-digit PIN) | RSA-OAEP-wrapped bundle, signed with RSA-PSS |
-| Identity check | none | out-of-band fingerprint pinning (trust-on-first-use) |
+| Identity check | none | fingerprint computed from the received key, pinned on first use, and rejected when the user declines a change |
 | Integrity | none | HMAC-SHA256, encrypt-then-MAC |
 | Replay protection | none | strictly increasing sequence number |
 | Result of every attack in `docs/UAT_Test_Plan.md` | succeeds | detected and/or rejected (except: a human who ignores a fingerprint-mismatch warning is still compromised — no algorithm fixes that, see §4) |

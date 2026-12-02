@@ -27,8 +27,12 @@ committee.
 | 11 | Passive capture + analysis | insecure | M: capture_passive on; after a call, run "Run passive analysis" | report shows the AES key exposed in the clear + a high ECB repeat ratio | | |
 | 12 | Passive capture + analysis | hardened | same, Mode=hardened | report shows no exposed key, ~0% repeat ratio | | |
 | 13 | Brute force | insecure | M: "Run brute-force demo" with the PIN both sides agreed on | correct PIN recovered in well under 1 second; extrapolated real-DES time reported | | |
+| 14 | Full-duplex live call | hardened | Select Live Call on both laptops, connect, then speak on both ends | Each person hears the other during the call. Record measured one-way latency and how it was measured. | | |
+| 15 | Idle, disconnect, reconnect | hardened | Connect in Live Call mode, wait 15 seconds before starting audio, then disconnect during playback and establish a new call | The idle connection remains usable. The remote UI returns to idle when disconnected and the next call plays normally. | | |
+| 16 | Refuse a fingerprint change | hardened | After pinning a test peer, connect with a different test identity and decline the changed fingerprint | The attempted session closes before accepting audio. The receiver can accept a new connection. | | |
+| 17 | Offline Wi-Fi password simulation | — | Run the simulation with the configured demo value `10101010` | The UI reports 10,101,011 attempts. Record the elapsed time displayed by the app. | | |
 
 **Backup plan**: record a screen+audio video of a full successful run
-(all 13 rows) a few days before the discussion, in case the live Wi-Fi
+(all scenarios) a few days before the discussion, in case the live Wi-Fi
 fails in the room. `OBS Studio` or Windows' built-in `Win+G` game bar can
 both record the screen.

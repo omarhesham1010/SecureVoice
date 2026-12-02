@@ -21,6 +21,8 @@ from securevoice.config import (
     SAMPLE_RATE, SAMPLE_WIDTH, CHANNELS, CHUNK_BYTES, CHUNK_MS, MAX_MESSAGE_SECONDS,
 )
 
+LIVE_QUEUE_CHUNKS = 5
+
 try:
     import sounddevice as sd
     _HAVE_AUDIO = True
@@ -132,7 +134,7 @@ class LiveMicStreamer:
 
     def __init__(self):
         self._stream = None
-        self._queue: "queue.Queue[bytes]" = queue.Queue()
+        self._queue: "queue.Queue[bytes]" = queue.Queue(maxsize=LIVE_QUEUE_CHUNKS)
         self._drain_thread: threading.Thread | None = None
         self._synthetic_thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -149,7 +151,10 @@ class LiveMicStreamer:
 
         def _audio_cb(indata, _frames, _time, _status):
             # Runs on sounddevice's own audio thread -- must stay fast.
-            self._queue.put(indata.copy().astype("<i2").tobytes())
+            try:
+                self._queue.put_nowait(indata.astype("<i2").tobytes())
+            except queue.Full:
+                pass
 
         self._stream = sd.InputStream(
             samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="int16",
@@ -205,7 +210,7 @@ class LiveSpeakerStreamer:
 
     def __init__(self):
         self._stream = None
-        self._queue: "queue.Queue[bytes]" = queue.Queue()
+        self._queue: "queue.Queue[bytes]" = queue.Queue(maxsize=LIVE_QUEUE_CHUNKS)
 
     def start(self) -> None:
         if not have_audio_device():
@@ -232,7 +237,17 @@ class LiveSpeakerStreamer:
     def push(self, pcm_bytes: bytes) -> None:
         if self._stream is None:
             return  # no audio device: drop silently, pipeline still runs
-        self._queue.put(pcm_bytes)
+        try:
+            self._queue.put_nowait(pcm_bytes)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(pcm_bytes)
+            except queue.Full:
+                pass
 
     def stop(self) -> None:
         if self._stream is not None:

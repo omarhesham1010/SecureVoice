@@ -10,9 +10,8 @@ fully terminate and re-originate the crypto on each side.
 """
 import socket
 import threading
-import time
 
-from securevoice.config import PORT, CONNECT_TIMEOUT, MAX_MESSAGE_SECONDS
+from securevoice.config import PORT, CONNECT_TIMEOUT, CHUNK_BYTES, CHUNK_MS, MAX_MESSAGE_SECONDS, MODE_HARDENED
 from securevoice.crypto.layered import IntegrityError, ReplayError
 from securevoice.crypto import keys as keymod
 from securevoice.net.peer_session import PeerSession
@@ -46,16 +45,26 @@ class VoiceLink:
         self.on_event("INFO", f"connecting to {self.peer_name} at {host}:{port} ...")
         s = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
         self._sock = s
-        self.session.handshake_as_initiator(s)
-        self._after_handshake()
+        try:
+            if self._stop.is_set():
+                raise ConnectionError("connection cancelled")
+            self.session.handshake_as_initiator(s)
+            s.settimeout(None)
+            self._after_handshake()
+        except Exception:
+            self.close()
+            raise
 
     def listen_and_accept(self, bind_host: str = "0.0.0.0", port: int = PORT) -> None:
         self.on_event("INFO", f"listening on {bind_host}:{port} for {self.peer_name} ...")
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listen_sock = srv
+        if self._stop.is_set():
+            srv.close()
+            return
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((bind_host, port))
         srv.listen(1)
-        self._listen_sock = srv
         # A stray TCP connect that never completes the handshake (a port
         # scan, a health-check probe, a peer discovery sweep) must not kill
         # the whole listener -- only a connection that actually completes
@@ -69,30 +78,32 @@ class VoiceLink:
                     return
                 raise
             try:
+                self._sock = conn
+                if self._stop.is_set():
+                    conn.close()
+                    return
+                conn.settimeout(CONNECT_TIMEOUT)
                 self.on_event("INFO", f"connection from {addr[0]}:{addr[1]}, attempting handshake ...")
                 self.session.handshake_as_responder(conn)
-            except (ConnectionError, OSError, EOFError) as e:
-                self.on_event("WARNING", f"handshake with {addr[0]}:{addr[1]} did not complete "
-                                          f"({type(e).__name__}) -- probably a probe/scan, not a real peer; "
-                                          f"still listening ...")
+                conn.settimeout(None)
+            except (ConnectionError, OSError, ValueError, KeyError, TypeError, EOFError) as e:
+                if not self._stop.is_set():
+                    self.on_event("WARNING", f"handshake with {addr[0]}:{addr[1]} failed: {e}; still listening")
                 try:
                     conn.close()
                 except OSError:
                     pass
                 continue
+            if self._stop.is_set():
+                return
             self.on_event("INFO", f"{self.peer_name} connected from {addr[0]}:{addr[1]}")
-            self._sock = conn
+            srv.close()
             self._after_handshake()
             return
 
     def _after_handshake(self) -> None:
-        fp = self.session.peer_fingerprint
-        trusted = self.session.fingerprint_trusted
-        if trusted:
-            self.on_event("INFO", f"{self.peer_name} fingerprint OK: {fp}")
-        else:
-            self.on_event("WARNING", f"*** FINGERPRINT MISMATCH for {self.peer_name}: {fp} *** "
-                                      f"this usually means a man-in-the-middle swapped the key -- verify out of band!")
+        if self.mode == MODE_HARDENED:
+            self.on_event("INFO", f"{self.peer_name} fingerprint accepted: {self.session.peer_fingerprint}")
 
     # -- sending ------------------------------------------------------------
     def send_message(self, pcm_bytes: bytes) -> int:
@@ -107,39 +118,61 @@ class VoiceLink:
         return n
 
     # -- receiving (background thread) ---------------------------------------
-    def start_receiving(self, on_message_pcm, on_live_chunk=None) -> None:
+    def start_receiving(self, on_message_pcm, on_live_chunk=None, *, on_closed=None) -> None:
         """on_message_pcm(pcm_bytes) is called once per complete message
         (i.e. once an END marker is seen), with all accepted chunks
         concatenated in order. If `on_live_chunk` is given, it is also
         called immediately with every chunk's raw PCM as soon as it is
         received (used by live-call mode for near-instant playback) --
         both callbacks can coexist safely, each in addition to the other."""
-        def _loop():
+        def _receive():
             buf = []
+            buffered_bytes = 0
+            overflow = False
+            max_bytes = (MAX_MESSAGE_SECONDS * 1000 // CHUNK_MS) * CHUNK_BYTES
             while not self._stop.is_set():
                 try:
                     seq, pcm = self.session.recv_chunk(self._sock)
                 except (IntegrityError, ReplayError) as e:
                     self.on_event("WARNING", f"ATTACK DETECTED and dropped ({type(e).__name__}): {e}")
                     continue
-                except (ConnectionError, OSError):
-                    self.on_event("INFO", "connection closed")
+                except (ConnectionError, OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+                    if not self._stop.is_set():
+                        self.on_event("INFO", f"connection closed: {exc}")
                     return
                 if seq == "END":
-                    if buf:
+                    if buf and not overflow:
                         full = b"".join(buf)
                         total_bytes = pcm  # recv_chunk returns ("END", total_bytes)
                         if isinstance(total_bytes, int) and 0 <= total_bytes <= len(full):
                             full = full[:total_bytes]
                         on_message_pcm(full)
-                        buf = []
+                    buf.clear()
+                    buffered_bytes = 0
+                    overflow = False
                     continue
                 if seq == "ERROR":
                     self.on_event("WARNING", f"protocol error: {pcm}")
                     continue
                 if on_live_chunk is not None:
                     on_live_chunk(pcm)
-                buf.append(pcm)
+                if on_message_pcm is not None and not overflow:
+                    buffered_bytes += len(pcm)
+                    if buffered_bytes > max_bytes:
+                        buf.clear()
+                        overflow = True
+                        self.on_event("WARNING", "received voice message exceeds duration limit")
+                    else:
+                        buf.append(pcm)
+
+        def _loop():
+            try:
+                _receive()
+            finally:
+                peer_closed = not self._stop.is_set()
+                self.close()
+                if peer_closed and on_closed is not None:
+                    on_closed()
         self._recv_thread = threading.Thread(target=_loop, daemon=True)
         self._recv_thread.start()
 
@@ -157,21 +190,35 @@ class VoiceLink:
         def _run():
             mic = LiveMicStreamer()
             total_bytes = 0
+            send_failed = threading.Event()
 
             def _on_chunk(pcm_bytes: bytes) -> None:
                 nonlocal total_bytes
-                with self._send_lock:
-                    self.session.send_chunk(self._sock, pcm_bytes)
+                if stop_event.is_set() or self._stop.is_set():
+                    return
+                try:
+                    with self._send_lock:
+                        self.session.send_chunk(self._sock, pcm_bytes)
+                except OSError as exc:
+                    self.on_event("WARNING", f"live send failed: {exc}")
+                    send_failed.set()
+                    return
                 total_bytes += len(pcm_bytes)
 
-            mic.start(_on_chunk)
             try:
-                while not stop_event.is_set():
-                    time.sleep(0.05)
+                mic.start(_on_chunk)
+                while not (self._stop.is_set() or send_failed.is_set() or stop_event.wait(0.05)):
+                    pass
+            except Exception as exc:
+                self.on_event("WARNING", f"live audio failed: {exc}")
             finally:
                 mic.stop()
-                with self._send_lock:
-                    self.session.send_end(self._sock, total_bytes=total_bytes)
+            if not self._stop.is_set() and not send_failed.is_set():
+                try:
+                    with self._send_lock:
+                        self.session.send_end(self._sock, total_bytes=total_bytes)
+                except OSError as exc:
+                    self.on_event("WARNING", f"live END failed: {exc}")
                 self.on_event("INFO", f"live call send ended ({total_bytes} bytes of audio) to {self.peer_name}")
 
         t = threading.Thread(target=_run, daemon=True)
@@ -182,6 +229,10 @@ class VoiceLink:
         self._stop.set()
         for s in (self._sock, self._listen_sock):
             if s is not None:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
                 try:
                     s.close()
                 except OSError:
