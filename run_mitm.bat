@@ -1,5 +1,13 @@
 @echo off
+setlocal
 cd /d "%~dp0"
-call .venv\Scripts\activate.bat
-python run_mitm.py
+if not exist ".venv\Scripts\python.exe" (
+    echo SecureVoice setup is missing. Run setup.bat in this folder first.
+    pause
+    exit /b 1
+)
+".venv\Scripts\python.exe" run_mitm.py
+set "SV_EXIT=%errorlevel%"
+if not "%SV_EXIT%"=="0" echo SecureVoice could not start. Run setup.bat and check the last error above.
 pause
+exit /b %SV_EXIT%

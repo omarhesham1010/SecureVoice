@@ -6,6 +6,11 @@ REM the laptop is touched.
 setlocal
 cd /d "%~dp0"
 
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
+    if not errorlevel 1 goto install_dependencies
+)
+
 set SV_PYTHON=python
 for %%V in (3.10 3.11 3.12) do (
     py -%%V -c "import sys" >nul 2>nul
@@ -29,6 +34,7 @@ echo Creating virtual environment in .venv ...
 %SV_PYTHON% -m venv --upgrade .venv
 if errorlevel 1 goto failed
 
+:install_dependencies
 echo Installing dependencies (pycryptodome, sounddevice, numpy) ...
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 if errorlevel 1 goto failed
@@ -40,6 +46,11 @@ if errorlevel 1 (
 )
 .venv\Scripts\python.exe -c "import Crypto.Cipher.AES, numpy, sounddevice"
 if errorlevel 1 goto failed
+.venv\Scripts\python.exe -c "import tkinter; tkinter.Tcl()"
+if errorlevel 1 (
+    echo Tkinter could not initialize. Repair Python and enable Tcl/Tk support.
+    goto failed
+)
 
 echo.
 echo Done. To run, double-click one of:
