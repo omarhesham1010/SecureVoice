@@ -279,8 +279,11 @@ class SecureVoiceApp(tk.Tk):
             mode_row, text="Live call (continuous, real-time -- near-instant playback on the other side)",
             variable=self.call_mode_var, value="live", command=self._on_call_mode_change)
         self.live_mode_radio.pack(side="left")
-        ttk.Label(audio_frame, text="Both sides must pick the SAME mode before connecting -- this is a manual "
-                                     "choice, not auto-negotiated.", foreground=GREY).pack(anchor="w", pady=(0, 6))
+        ttk.Label(audio_frame, text="Either side can switch between Voice message and Live call at any time -- "
+                                     "even while already connected -- without reconnecting; the two sides don't "
+                                     "need to pick the same one first, the receiver handles either kind at any "
+                                     "moment. Only locked while a recording/call is actually in progress.",
+                  foreground=GREY, wraplength=880, justify="left").pack(anchor="w", pady=(0, 6))
 
         btn_row = ttk.Frame(audio_frame)
         btn_row.pack(fill="x")
@@ -953,10 +956,22 @@ class SecureVoiceApp(tk.Tk):
 
     # ------------------------------------------------------------------ Sender / Receiver
     def _lock_connection_controls(self, locked: bool) -> None:
+        # Flexibility fix: the call-mode radios (message/live) used to be
+        # locked for the ENTIRE duration of the connection, forcing a full
+        # disconnect/reconnect just to switch between a quick voice message
+        # and a live call. The wire protocol never required that -- both
+        # directions always just send chunks + an END marker, and the
+        # receiver (since the start_receiving fix below) now handles either
+        # kind at any moment -- so only _update_call_mode_lock() (driven by
+        # whether a recording/call is actually in progress right now) locks
+        # them, never the mere fact of being connected.
         state = ["disabled"] if locked else ["!disabled"]
         for w in (self.connect_btn,):
             w.state(state)
         self.disconnect_btn.state(["!disabled"] if locked else ["disabled"])
+
+    def _update_call_mode_lock(self) -> None:
+        state = ["disabled"] if self.recording else ["!disabled"]
         self.message_mode_radio.state(state)
         self.live_mode_radio.state(state)
 
@@ -1041,10 +1056,19 @@ class SecureVoiceApp(tk.Tk):
         if self.link is not link:
             return
         self._set_status("connected")
-        live = self.call_mode_var.get() == "live"
+        self._update_call_mode_lock()
+        self._live_chunk_seen = False
+        # Flexibility fix: always register BOTH callbacks, regardless of
+        # the LOCAL call_mode_var -- the receiver can't know in advance
+        # which way the peer will choose to send on any given turn (that
+        # choice can now change mid-connection, see _update_call_mode_lock),
+        # so it must handle either a discrete voice message or a live
+        # call's chunk stream at any time. _on_message_received skips the
+        # redundant full-message playback when the chunks were already
+        # played live as they arrived (see _on_live_chunk_received).
         link.start_receiving(
-            None if live else self._on_message_received,
-            on_live_chunk=(lambda pcm: self._on_live_chunk_received(link, pcm)) if live else None,
+            self._on_message_received,
+            on_live_chunk=lambda pcm: self._on_live_chunk_received(link, pcm),
             on_closed=lambda: self.after(0, self._finish_link, link, "idle"),
         )
 
@@ -1066,16 +1090,34 @@ class SecureVoiceApp(tk.Tk):
         self.log("INFO", "disconnected")
 
     def _on_message_received(self, pcm: bytes) -> None:
+        with self._live_audio_lock:
+            already_played_live = self._live_chunk_seen
+            self._live_chunk_seen = False
+            if already_played_live:
+                # This "message" was actually a live call (or the peer was
+                # in live mode when they sent it) -- every chunk was already
+                # pushed to the speaker and played the instant it arrived,
+                # so playing the reassembled full buffer again would be an
+                # audible echo of what was just heard live. Stop/reset the
+                # speaker for whatever comes next on this same connection,
+                # but skip the save (and the save keeps _live_recv_buf's
+                # own flush on disconnect from double-saving the same audio).
+                self._stop_live_speaker(save_history=False)
         path = os.path.join(RECEIVED_DIR, f"received_{time.strftime('%Y%m%d_%H%M%S')}.wav")
         audio_io.save_wav(path, pcm)
-        self.log("INFO", f"received a voice message ({len(pcm)} bytes) -> saved to {path}, playing...")
-        audio_io.play_pcm(pcm)
+        if already_played_live:
+            self.log("INFO", f"received a live-streamed message ({len(pcm)} bytes) -> saved to {path} "
+                              f"(already played live as it arrived)")
+        else:
+            self.log("INFO", f"received a voice message ({len(pcm)} bytes) -> saved to {path}, playing...")
+            audio_io.play_pcm(pcm)
         self.after(0, self._refresh_history)
 
     def _on_live_chunk_received(self, link, pcm_chunk: bytes) -> None:
         with self._live_audio_lock:
             if self.link is not link:
                 return
+            self._live_chunk_seen = True
             if self._live_speaker is None:
                 self._live_speaker = audio_io.LiveSpeakerStreamer()
                 self._live_speaker.start()
@@ -1129,6 +1171,7 @@ class SecureVoiceApp(tk.Tk):
                 messagebox.showinfo("Not connected", "Connect/listen first (see the Voice Call tab).")
                 return
             self.recording = True
+            self._update_call_mode_lock()
             self._record_started_at = time.time()
             self._stop_record = threading.Event()
             link, stop_record = self.link, self._stop_record
@@ -1167,6 +1210,7 @@ class SecureVoiceApp(tk.Tk):
         if self._stop_record is not stop_record:
             return
         self.recording = False
+        self._update_call_mode_lock()
         self._on_call_mode_change()
         if self.link is link:
             self._set_status("connected")

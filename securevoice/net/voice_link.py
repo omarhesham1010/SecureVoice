@@ -117,14 +117,40 @@ class VoiceLink:
         self.on_event("INFO", f"sent 1 message ({n} chunks, {len(pcm_bytes)} bytes of audio) to {self.peer_name}")
         return n
 
+    def send_chunk(self, pcm_bytes: bytes) -> None:
+        """Sends exactly one already-chunk-sized piece of raw PCM right now,
+        without an END marker -- the low-level primitive `send_message` and
+        `start_live_call_send` both build on. Exposed publicly so a relay
+        (ActiveKeySubRelay) can forward each decrypted chunk to the other
+        side AS IT ARRIVES instead of buffering a whole message/call first,
+        which is what makes a live call through the active MITM feel live
+        instead of silent-then-one-big-burst at hangup."""
+        with self._send_lock:
+            self.session.send_chunk(self._sock, pcm_bytes)
+
+    def send_end(self, total_bytes: int | None = None) -> None:
+        """Sends the END marker that closes out a message/call segment,
+        without re-sending any chunks (see send_chunk)."""
+        with self._send_lock:
+            self.session.send_end(self._sock, total_bytes=total_bytes)
+
     # -- receiving (background thread) ---------------------------------------
-    def start_receiving(self, on_message_pcm, on_live_chunk=None, *, on_closed=None) -> None:
+    def start_receiving(self, on_message_pcm, on_live_chunk=None, *, on_closed=None, on_end=None) -> None:
         """on_message_pcm(pcm_bytes) is called once per complete message
         (i.e. once an END marker is seen), with all accepted chunks
-        concatenated in order. If `on_live_chunk` is given, it is also
-        called immediately with every chunk's raw PCM as soon as it is
-        received (used by live-call mode for near-instant playback) --
-        both callbacks can coexist safely, each in addition to the other."""
+        concatenated in order -- but only if the message fit under the
+        MAX_MESSAGE_SECONDS buffering cap (see `overflow` below); a call
+        longer than that cap never calls on_message_pcm at all (by design,
+        for the plain Sender/Receiver, where "message" mode is capped
+        anyway). If `on_live_chunk` is given, it is also called immediately
+        with every chunk's raw PCM as soon as it is received (used by
+        live-call mode for near-instant playback) -- both callbacks can
+        coexist safely, each in addition to the other. `on_end(total_bytes)`
+        (optional) fires on EVERY END marker regardless of the overflow cap
+        -- unlike on_message_pcm it never buffers anything, so it is the
+        right hook for something that must always know a message/call
+        ended even past the cap (e.g. ActiveKeySubRelay forwarding the END
+        of a long live call it has already been relaying chunk-by-chunk)."""
         def _receive():
             buf = []
             buffered_bytes = 0
@@ -141,12 +167,14 @@ class VoiceLink:
                         self.on_event("INFO", f"connection closed: {exc}")
                     return
                 if seq == "END":
+                    total_bytes = pcm  # recv_chunk returns ("END", total_bytes)
                     if buf and not overflow:
                         full = b"".join(buf)
-                        total_bytes = pcm  # recv_chunk returns ("END", total_bytes)
                         if isinstance(total_bytes, int) and 0 <= total_bytes <= len(full):
                             full = full[:total_bytes]
                         on_message_pcm(full)
+                    if on_end is not None:
+                        on_end(total_bytes)
                     buf.clear()
                     buffered_bytes = 0
                     overflow = False

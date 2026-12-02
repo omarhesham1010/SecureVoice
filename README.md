@@ -210,3 +210,84 @@ show live with nothing but the laptop in front of you.
 - **Windows asks for firewall permission mid-demo**: click Allow — do a
   dry run on each laptop at least once *before* the discussion so this
   never happens live.
+
+## 9. Review pass (2026-12-02): bug fixes + mid-connection flexibility
+
+Three real bugs found and fixed, all with a passing automated test
+(66/66 unit tests pass: `.venv\Scripts\python -m pytest tests\ -q`):
+
+1. **"Discover devices on network" only ever found localhost.**
+   `attacks/network_discovery.py`'s default scan target was hardcoded to
+   `["127.0.0.1"]` — correct for testing all three roles on one laptop,
+   but it meant the Discover button in the MITM tab could never find the
+   real Sender/Receiver when they are genuinely on separate laptops/VMs,
+   exactly the 3-laptop setup in §3. Fixed: it now derives THIS machine's
+   own LAN `/24` (`get_local_subnet_hosts()`, no packets sent — it's the
+   standard "open a UDP socket toward 8.8.8.8, read back the local
+   address the OS picked" trick) and port-scans every host in it
+   concurrently (a 254-host sweep finishes in a couple of seconds, not
+   minutes). Typing the real IP manually (§3) still always works and
+   still needs no discovery at all — this only fixes the optional
+   "discover it for me" button for the real multi-machine case.
+2. **A live call through the Active key-substitution relay was silent
+   until hangup, then played back as one huge burst — and anything past
+   60 seconds was silently dropped.** `net/relay_active.py` only hooked
+   `on_message_pcm` (fires once, on END), so for a live call (no END
+   until "End call" is pressed) nothing reached the other side until the
+   call ended, and `voice_link.py`'s own `MAX_MESSAGE_SECONDS` buffering
+   cap discarded everything if the call ran past 60s. Fixed: each
+   decrypted chunk is now relayed to the other side the instant it
+   arrives (`VoiceLink.send_chunk`, a new public one-chunk send primitive;
+   see `tests/test_attacks.py::TestActiveRelayLiveCallIsRealTime`), with
+   the discrete "replace this message with a .wav" substitution feature
+   (which fundamentally needs the whole message before deciding) kept
+   working exactly as before by falling back to the old buffer-then-send
+   behavior only while that checkbox is armed. A matching fix in
+   `voice_link.py` (`on_end` callback) makes sure the END marker still
+   gets forwarded even for a call that ran past the 60s buffering cap.
+3. **Switching between Voice message and Live call required a full
+   disconnect/reconnect**, even though the wire protocol never actually
+   required the two sides to agree on it beforehand — both just send
+   chunks + an END marker either way. Fixed (this is also the
+   "flexibility" ask): the Receiver now always listens for BOTH kinds at
+   once and the two radio buttons are only locked while a
+   recording/call is actually in progress, not for the whole connection
+   — so either side can freely alternate between a quick voice message
+   and a live call, mid-connection, with no reconnect. Playback
+   deduplicates correctly either way (a message that arrived as live
+   chunks is not played a second time once reassembled).
+
+**Already flexible, unchanged (confirmed working, not newly added):** the
+MITM tab's attack toggles (tamper/replay/drop/capture N, substitution)
+already applied live to a running relay without a restart
+(`_sync_relay_options`, wired to every checkbox/entry via `trace_add`) —
+this was already correct before this pass.
+
+**Deliberately NOT made changeable without reconnecting:** the Mode
+(hardened/insecure) and the PIN. Both are baked into the one-time key
+exchange (RSA handshake or PIN-derived DES key) — changing either mid-
+session is cryptographically equivalent to re-keying, which this project
+treats as a new handshake on purpose (so the security story stays simple
+to explain in the discussion). If you want this for a future pass, the
+clean way is an in-band `RENEGOTIATE` control message (framing.py already
+supports arbitrary message types) that re-runs just the KEYX step over
+the *same* TCP socket instead of closing and reconnecting it — a
+real middle ground between "reconnect" and "change anything for free".
+
+**Ideas for Omar/Lekaa to consider, not implemented here:**
+- A visual "chunk sequence diagram" tab showing live seq numbers
+  flowing A→M→B in real time — would make the replay/drop/tamper attacks
+  even more obvious to a non-technical audience in the demo.
+- `get_local_subnet_hosts()` (new in this pass) could also back a
+  "confirm which laptop is which" step: show each discovered host's
+  round-trip latency so the operator can visually tell the three laptops
+  apart on the network before typing which is which.
+- The 60-second `MAX_MESSAGE_SECONDS` cap is only enforced on the
+  receiving side's buffering; consider also capping `record_pcm`/the
+  "Voice message" button at exactly 60s with a visible countdown (the
+  live call path already has no cap, by design).
+- `_end_mac`'s replay/integrity protection is per-message (seq resets
+  conceptually at session level, not simply monotonic across
+  reconnects) — worth one paragraph in the IEEE writeup explicitly
+  stating the threat model boundary (a reconnect resets sequence state)
+  so a question about it in the discussion isn't a surprise.

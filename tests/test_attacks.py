@@ -203,6 +203,66 @@ class TestActiveRelayForwardsRealVoice(unittest.TestCase):
         relay.close()
 
 
+class TestActiveRelayLiveCallIsRealTime(unittest.TestCase):
+    """Bug fix: the active relay used to only hook on_message_pcm, so a
+    live call (chunks sent with no END until hangup) sat completely
+    silent through the relay until the very end. Proves chunks now reach
+    the far side (via on_live_chunk) WHILE the call is still in progress,
+    before any END has been sent at all."""
+
+    def test_live_chunks_arrive_before_end_is_sent(self):
+        import time
+
+        mode = MODE_HARDENED
+        receiver_port = _free_port()
+        relay_listen_port = _free_port()
+
+        receiver = VoiceLink("recv_live", "mitm", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        live_chunks_received = []
+
+        def _accept_and_receive():
+            receiver.listen_and_accept("127.0.0.1", receiver_port)
+            receiver.start_receiving(None, on_live_chunk=live_chunks_received.append)
+
+        t_recv = threading.Thread(target=_accept_and_receive, daemon=True)
+        t_recv.start()
+        time.sleep(0.2)
+
+        relay = ActiveKeySubRelay("127.0.0.1", receiver_port, relay_listen_port, mode,
+                                   on_event=lambda *_: None, on_fingerprint=lambda *_: True)
+        t_relay = threading.Thread(target=relay.run, daemon=True)
+        t_relay.start()
+
+        sender = VoiceLink("send_live", "mitm", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        time.sleep(0.5)
+        sender.connect_out("127.0.0.1", relay_listen_port)
+
+        first_chunk = os.urandom(CHUNK_BYTES)
+        second_chunk = os.urandom(CHUNK_BYTES)
+        sender.send_chunk(first_chunk)
+
+        # The whole point of the fix: this chunk must show up on the far
+        # side WITHOUT an END ever being sent -- i.e. while the "call" is
+        # still ongoing, not buffered until hangup.
+        deadline = time.time() + 5
+        while time.time() < deadline and not live_chunks_received:
+            time.sleep(0.02)
+        self.assertEqual(live_chunks_received, [first_chunk],
+                          "first live chunk must be relayed in real time, before any END is sent")
+
+        sender.send_chunk(second_chunk)
+        deadline = time.time() + 5
+        while time.time() < deadline and len(live_chunks_received) < 2:
+            time.sleep(0.02)
+        self.assertEqual(live_chunks_received, [first_chunk, second_chunk])
+
+        sender.send_end(total_bytes=len(first_chunk) + len(second_chunk))
+
+        sender.close()
+        receiver.close()
+        relay.close()
+
+
 class TestDecryptCapturedMessage(unittest.TestCase):
     """Requirement 4: passive capture in insecure mode must yield the real
     decrypted audio, not just statistics, by chaining key_exposure_scan +
