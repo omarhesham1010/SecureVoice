@@ -14,7 +14,7 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from securevoice import audio_io
 from securevoice.attacks import bruteforce, passive as passive_mod
@@ -29,25 +29,34 @@ from securevoice.net.voice_link import VoiceLink
 
 ROLES = ("Sender", "Receiver", "MITM")
 
-# -- palette (matches the project's other documents: navy / green) --------
-NAVY = "#062B49"
-DEEP_GREEN = "#2F5233"
-GREEN = "#3F8F4F"
-LIGHT_GREEN = "#EAF6EC"
-AMBER = "#B9770E"
-RED = "#B03A2E"
-GREY = "#5D6D7E"
-PANEL_BG = "#F4F7F6"
+# -- dark palette ------------------------------------------------------
+PANEL_BG = "#111720"
+HEADER_BG = "#192432"
+INPUT_BG = "#0C1118"
+CONTROL_BG = "#202D3B"
+HOVER_BG = "#2C3C4E"
+BORDER = "#38495D"
+TEXT = "#E8EFF7"
+GREY = "#A7B6C8"
+DISABLED = "#8392A4"
+ACCENT = "#82CEF4"
+ACCENT_BG = "#285275"
+GREEN = "#92E4B9"
+GREEN_BG = "#17352F"
+AMBER = "#F4CA87"
+AMBER_BG = "#3B2D21"
+RED = "#FFADB7"
+RED_BG = "#422630"
 
 STATUS_COLORS = {
-    "idle": (GREY, "#E5E8E8"),
-    "connecting": (AMBER, "#FDEBD0"),
-    "listening": (AMBER, "#FDEBD0"),
-    "connected": (GREEN, LIGHT_GREEN),
-    "recording": (RED, "#FDECEA"),
-    "sending": (AMBER, "#FDEBD0"),
-    "relay running": (GREEN, LIGHT_GREEN),
-    "error": (RED, "#FDECEA"),
+    "idle": (GREY, CONTROL_BG),
+    "connecting": (AMBER, AMBER_BG),
+    "listening": (AMBER, AMBER_BG),
+    "connected": (GREEN, GREEN_BG),
+    "recording": (RED, RED_BG),
+    "sending": (AMBER, AMBER_BG),
+    "relay running": (GREEN, GREEN_BG),
+    "error": (RED, RED_BG),
 }
 
 
@@ -56,7 +65,7 @@ class SecureVoiceApp(tk.Tk):
         super().__init__()
         self.title("SecureVoice — CS401 Computer Security course project")
         self.geometry("980x760")
-        self.minsize(900, 680)
+        self.minsize(900, 520)
         self.configure(bg=PANEL_BG)
 
         self._setup_style()
@@ -83,22 +92,59 @@ class SecureVoiceApp(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure(".", font=("Segoe UI", 10), background=PANEL_BG)
-        style.configure("Header.TFrame", background=NAVY)
-        style.configure("Header.TLabel", background=NAVY, foreground="white", font=("Segoe UI", 16, "bold"))
-        style.configure("SubHeader.TLabel", background=NAVY, foreground="#CFE8D6", font=("Segoe UI", 9))
-        style.configure("Card.TLabelframe", background=PANEL_BG, bordercolor="#B9C2C1")
-        style.configure("Card.TLabelframe.Label", background=PANEL_BG, foreground=DEEP_GREEN, font=("Segoe UI", 10, "bold"))
-        style.configure("TLabelframe", background=PANEL_BG)
-        style.configure("TLabelframe.Label", background=PANEL_BG)
-        style.configure("TFrame", background=PANEL_BG)
-        style.configure("TLabel", background=PANEL_BG)
-        style.configure("TCheckbutton", background=PANEL_BG)
-        style.configure("TRadiobutton", background=PANEL_BG)
-        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"))
-        style.configure("Chip.TLabel", font=("Segoe UI", 10, "bold"), padding=(10, 4))
-        style.configure("TNotebook", background=PANEL_BG)
-        style.configure("TNotebook.Tab", font=("Segoe UI", 10), padding=(12, 6))
+        style.configure(".", font=("Segoe UI", 10), background=PANEL_BG, foreground=TEXT,
+                        bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, focuscolor=ACCENT,
+                        selectbackground=ACCENT_BG, selectforeground=TEXT, troughcolor=INPUT_BG,
+                        arrowcolor=TEXT)
+        style.configure("Header.TFrame", background=HEADER_BG)
+        style.configure("Header.TLabel", background=HEADER_BG, font=("Segoe UI", 16, "bold"))
+        style.configure("SubHeader.TLabel", background=HEADER_BG, foreground=GREY, font=("Segoe UI", 9))
+        style.configure("Card.TLabelframe.Label", foreground=ACCENT, font=("Segoe UI", 10, "bold"))
+
+        style.configure("TButton", background=CONTROL_BG, padding=(10, 5))
+        style.map("TButton", background=[("disabled", PANEL_BG), ("pressed", ACCENT_BG), ("active", HOVER_BG)],
+                  foreground=[("disabled", DISABLED)], bordercolor=[("focus", ACCENT)])
+        style.configure("Accent.TButton", background=ACCENT_BG, font=("Segoe UI", 10, "bold"))
+        style.map("Accent.TButton", background=[("disabled", PANEL_BG), ("pressed", HOVER_BG), ("active", "#356887")])
+
+        for widget_style in ("TEntry", "TCombobox", "TSpinbox"):
+            style.configure(widget_style, background=CONTROL_BG, fieldbackground=INPUT_BG, insertcolor=TEXT)
+            style.map(widget_style, fieldbackground=[("disabled", PANEL_BG), ("readonly", INPUT_BG)],
+                      foreground=[("disabled", DISABLED)], arrowcolor=[("disabled", DISABLED)],
+                      bordercolor=[("focus", ACCENT)])
+
+        for widget_style in ("TCheckbutton", "TRadiobutton"):
+            style.configure(widget_style, indicatorbackground=INPUT_BG)
+            style.map(widget_style, background=[("active", CONTROL_BG)],
+                      foreground=[("disabled", DISABLED)],
+                      indicatorbackground=[("disabled", PANEL_BG), ("selected", ACCENT_BG)])
+
+        style.configure("TNotebook.Tab", background=CONTROL_BG, foreground=GREY, padding=(14, 7))
+        style.map("TNotebook.Tab", background=[("selected", ACCENT_BG), ("active", HOVER_BG)],
+                  foreground=[("selected", TEXT), ("active", TEXT)])
+        style.configure("Vertical.TScrollbar", background=CONTROL_BG)
+        style.map("Vertical.TScrollbar", background=[("pressed", ACCENT_BG), ("active", HOVER_BG)])
+
+        for widget in ("Text", "Listbox"):
+            self.option_add(f"*{widget}.background", INPUT_BG)
+            self.option_add(f"*{widget}.foreground", TEXT)
+            self.option_add(f"*{widget}.selectBackground", ACCENT_BG)
+            self.option_add(f"*{widget}.selectForeground", TEXT)
+            self.option_add(f"*{widget}.highlightBackground", BORDER)
+            self.option_add(f"*{widget}.highlightColor", ACCENT)
+            self.option_add(f"*{widget}.highlightThickness", 1)
+            self.option_add(f"*{widget}.borderWidth", 0)
+        self.option_add("*Text.insertBackground", TEXT)
+
+    def _build_scrollable_text(self, parent, **options):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        box = tk.Text(frame, **options)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=box.yview)
+        box.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        box.pack(side="left", fill="both", expand=True)
+        return box
 
     # ------------------------------------------------------------------ header
     def _build_header(self, default_role):
@@ -112,7 +158,7 @@ class SecureVoiceApp(tk.Tk):
         right.pack(side="right")
         self.chip_var = tk.StringVar(value="checkpoint: idle")
         self.chip = tk.Label(right, textvariable=self.chip_var, font=("Segoe UI", 10, "bold"),
-                              bg="#E5E8E8", fg=GREY, padx=12, pady=4, bd=0)
+                              bg=CONTROL_BG, fg=GREY, padx=12, pady=4, bd=0)
         self.chip.pack(side="right")
 
         controls = ttk.Frame(self, padding=(14, 8, 14, 4))
@@ -157,7 +203,7 @@ class SecureVoiceApp(tk.Tk):
             self._draw_pipeline()
 
     def _set_status(self, text: str) -> None:
-        fg, bg = STATUS_COLORS.get(text, (GREY, "#E5E8E8"))
+        fg, bg = STATUS_COLORS.get(text, STATUS_COLORS["idle"])
         self.chip_var.set(f"checkpoint: {text}")
         self.chip.configure(fg=fg, bg=bg)
 
@@ -166,17 +212,53 @@ class SecureVoiceApp(tk.Tk):
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=14, pady=(4, 4))
 
-        self.call_tab = ttk.Frame(self.notebook, padding=10)
-        self.mitm_tab = ttk.Frame(self.notebook, padding=10)
-        self.lab_tab = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(self.call_tab, text="  \U0001F4DE  Voice Call  ")
-        self.notebook.add(self.mitm_tab, text="  \U0001F575  MITM Attacks  ")
-        self.notebook.add(self.lab_tab, text="  \U0001F9EA  Classical Ciphers Lab  ")
+        self.call_tab = self._add_scrollable_tab("  \U0001F4DE  Voice Call  ")
+        self.mitm_tab = self._add_scrollable_tab("  \U0001F575  MITM Attacks  ")
+        self.lab_tab = self._add_scrollable_tab("  \U0001F9EA  Classical Ciphers Lab  ")
+        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind(event, self._scroll_tab_from_wheel, add="+")
 
         self._build_call_tab()
         self._build_mitm_tab()
         self._build_lab_tab()
         self._on_role_change()
+
+    def _add_scrollable_tab(self, title):
+        page = ttk.Frame(self.notebook)
+        self.notebook.add(page, text=title)
+
+        canvas = tk.Canvas(page, background=PANEL_BG, highlightthickness=0,
+                           width=1, height=1, yscrollincrement=24)
+        scrollbar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        content = ttk.Frame(canvas, padding=10)
+        window = canvas.create_window(0, 0, window=content, anchor="nw")
+        content.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox(window)))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        return content
+
+    def _scroll_tab_from_wheel(self, event):
+        widget = self.winfo_containing(event.x_root, event.y_root) or event.widget
+        if isinstance(widget, (tk.Text, tk.Listbox, ttk.Combobox, ttk.Spinbox, ttk.Scrollbar)):
+            return
+        while widget is not None:
+            if isinstance(widget, tk.Canvas) and widget.master.master is self.notebook:
+                break
+            widget = widget.master
+        if widget is None:
+            return
+        first, last = widget.yview()
+        if first == 0.0 and last == 1.0:
+            return
+        if event.num in (4, 5):
+            units = -1 if event.num == 4 else 1
+        else:
+            units = -int(event.delta / 120) or (-1 if event.delta > 0 else 1)
+        widget.yview_scroll(units * 3, "units")
+        return "break"
 
     # -- Call tab ---------------------------------------------------------
     def _build_call_tab(self):
@@ -230,7 +312,7 @@ class SecureVoiceApp(tk.Tk):
                                    style="Card.TLabelframe", padding=10)
         fp_frame.pack(fill="x", pady=(0, 10))
         self.fp_var = tk.StringVar(value="(not connected yet)")
-        tk.Label(fp_frame, textvariable=self.fp_var, font=("Consolas", 12, "bold"), bg=PANEL_BG, fg=NAVY).pack(side="left")
+        tk.Label(fp_frame, textvariable=self.fp_var, font=("Consolas", 12, "bold"), bg=PANEL_BG, fg=ACCENT).pack(side="left")
 
         hint = ("Compare this string with the other laptop's screen out loud (phone call / in person) before "
                 "trusting it — a matching fingerprint the FIRST time is fine; a fingerprint that CHANGES later "
@@ -240,7 +322,7 @@ class SecureVoiceApp(tk.Tk):
         diagram_frame = ttk.LabelFrame(self.call_tab, text="Live pipeline (updates with Mode)",
                                         style="Card.TLabelframe", padding=8)
         diagram_frame.pack(fill="both", expand=True, pady=(10, 0))
-        self.pipeline_canvas = tk.Canvas(diagram_frame, bg="white", highlightthickness=0, height=140)
+        self.pipeline_canvas = tk.Canvas(diagram_frame, bg=INPUT_BG, highlightthickness=0, height=140)
         self.pipeline_canvas.pack(fill="both", expand=True)
         self.pipeline_canvas.bind("<Configure>", lambda _e: self._draw_pipeline())
 
@@ -250,13 +332,13 @@ class SecureVoiceApp(tk.Tk):
         w = max(c.winfo_width(), 760)
         h = max(c.winfo_height(), 120)
         hardened = self.mode_var.get() == MODE_HARDENED
-        steps = [("\U0001F3A4\nPCM audio\nchunk", "#DDE6E3", NAVY)]
-        steps.append(("Layer 1\nDES\n(8-byte key)", "#FCE4D6" if not hardened else "#EAF6EC",
-                      AMBER if not hardened else DEEP_GREEN))
-        steps.append(("Layer 2\nAES-256\n(outer layer)", "#EAF6EC", DEEP_GREEN))
+        steps = [("\U0001F3A4\nPCM audio\nchunk", CONTROL_BG, ACCENT)]
+        steps.append(("Layer 1\nDES\n(8-byte key)", GREEN_BG if hardened else AMBER_BG,
+                      GREEN if hardened else AMBER))
+        steps.append(("Layer 2\nAES-256\n(outer layer)", GREEN_BG, GREEN))
         if hardened:
-            steps.append(("Layer 3\nHMAC-SHA256\n(integrity)", "#E8F0FE", NAVY))
-        steps.append(("\U0001F4E1\nTCP\nsocket", "#DDE6E3", NAVY))
+            steps.append(("Layer 3\nHMAC-SHA256\n(integrity)", CONTROL_BG, ACCENT))
+        steps.append(("\U0001F4E1\nTCP\nsocket", CONTROL_BG, ACCENT))
 
         n = len(steps)
         box_w = min(150, (w - 40) // n - 14)
@@ -273,7 +355,7 @@ class SecureVoiceApp(tk.Tk):
             cx += box_w + gap
         mode_note = ("CBC + random IV, encrypt-then-MAC" if hardened else
                       "⚠ ECB mode: identical plaintext blocks look identical in the ciphertext")
-        c.create_text(w / 2, h - 10, text=mode_note, fill=(DEEP_GREEN if hardened else RED), font=("Segoe UI", 9, "italic"))
+        c.create_text(w / 2, h - 10, text=mode_note, fill=GREEN if hardened else AMBER, font=("Segoe UI", 9, "italic"))
 
     def _build_network_fields(self):
         for w in self.net_frame.winfo_children():
@@ -385,7 +467,7 @@ class SecureVoiceApp(tk.Tk):
                  bg=PANEL_BG, fg=GREY).pack(anchor="w")
         self.mitm_stats_var = tk.StringVar(value="")
         tk.Label(status, textvariable=self.mitm_stats_var, font=("Consolas", 10),
-                 bg=PANEL_BG, fg=NAVY).pack(anchor="w")
+                 bg=PANEL_BG, fg=TEXT).pack(anchor="w")
 
         choice = ttk.LabelFrame(self.mitm_tab, text="Attack type", style="Card.TLabelframe", padding=10)
         choice.pack(fill="x", pady=(0, 10))
@@ -730,7 +812,7 @@ class SecureVoiceApp(tk.Tk):
         info_frame = ttk.LabelFrame(self.lab_tab, text="About this cipher", style="Card.TLabelframe", padding=10)
         info_frame.pack(fill="both", expand=True)
         self.cipher_info_var = tk.StringVar()
-        ttk.Label(info_frame, textvariable=self.cipher_info_var, foreground=NAVY,
+        ttk.Label(info_frame, textvariable=self.cipher_info_var, foreground=TEXT,
                   wraplength=880, justify="left").pack(anchor="nw", fill="both", expand=True)
         self._update_cipher_info()
 
@@ -793,10 +875,10 @@ class SecureVoiceApp(tk.Tk):
     def _build_log_panel(self):
         log_frame = ttk.LabelFrame(self, text="Event log  (also written to logs\\*.log)", style="Card.TLabelframe", padding=6)
         log_frame.pack(fill="both", expand=False, padx=14, pady=(0, 10))
-        self.log_text = scrolledtext.ScrolledText(log_frame, height=10, state="disabled", font=("Consolas", 9), bg="white")
-        self.log_text.pack(fill="both", expand=True)
-        self.log_text.tag_config("WARNING", foreground=RED, font=("Consolas", 9, "bold"))
-        self.log_text.tag_config("INFO", foreground=NAVY)
+        self.log_text = self._build_scrollable_text(log_frame, height=10, state="disabled", font=("Consolas", 9))
+        self.log_text.tag_config("WARNING", foreground=AMBER, font=("Consolas", 9, "bold"))
+        self.log_text.tag_config("INFO", foreground=TEXT)
+        self.log_text.tag_config("ERROR", foreground=RED, font=("Consolas", 9, "bold"))
 
     def _on_role_change(self):
         # Switching role mid-demo must not leave a stale connection/relay
@@ -808,10 +890,10 @@ class SecureVoiceApp(tk.Tk):
 
         self._build_network_fields()
         if self.role_var.get() == "MITM":
-            self.notebook.select(self.mitm_tab)
+            self.notebook.select(self.mitm_tab.master.master)
             self.record_btn.state(["disabled"])
         else:
-            self.notebook.select(self.call_tab)
+            self.notebook.select(self.call_tab.master.master)
             self.record_btn.state(["!disabled"])
 
     # ------------------------------------------------------------------ logging
@@ -1242,8 +1324,8 @@ class SecureVoiceApp(tk.Tk):
         top = tk.Toplevel(self)
         top.title(title)
         top.geometry("640x420")
-        box = scrolledtext.ScrolledText(top, font=("Consolas", 9))
-        box.pack(fill="both", expand=True)
+        top.configure(background=PANEL_BG, padx=12, pady=12)
+        box = self._build_scrollable_text(top, font=("Consolas", 9))
         box.insert("end", text)
         box.configure(state="disabled")
 
