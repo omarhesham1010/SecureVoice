@@ -492,28 +492,38 @@ class SecureVoiceApp(tk.Tk):
         ttk.Checkbutton(self.transparent_opts, text="Passive capture (feeds entropy / ECB-leak / key-exposure analysis below)",
                          variable=self.capture_var).grid(row=0, column=0, columnspan=4, sticky="w", pady=2)
 
+        self.listen_live_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.transparent_opts,
+                         text="\U0001F3A7  Listen live as messages are relayed (real time, INSECURE mode only)",
+                         variable=self.listen_live_var).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 2))
+        ttk.Label(self.transparent_opts,
+                  text="(hardened mode never exposes a key through a transparent relay -- this plays nothing "
+                       "there, honestly, rather than faking a crypto break the project doesn't have)",
+                  foreground=GREY, wraplength=760, justify="left").grid(
+            row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
+
         self.tamper_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(self.transparent_opts, text="Active attack: tamper — flip a bit in every Nth chunk, N =",
-                         variable=self.tamper_var).grid(row=1, column=0, sticky="w", pady=2)
+                         variable=self.tamper_var).grid(row=3, column=0, sticky="w", pady=2)
         self.tamper_n_var = tk.StringVar(value="3")
-        ttk.Entry(self.transparent_opts, textvariable=self.tamper_n_var, width=4).grid(row=1, column=1, sticky="w")
+        ttk.Entry(self.transparent_opts, textvariable=self.tamper_n_var, width=4).grid(row=3, column=1, sticky="w")
 
         self.replay_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(self.transparent_opts, text="Active attack: replay the last message after delay (s) =",
-                         variable=self.replay_var).grid(row=2, column=0, sticky="w", pady=2)
+                         variable=self.replay_var).grid(row=4, column=0, sticky="w", pady=2)
         self.replay_delay_var = tk.StringVar(value="3.0")
-        ttk.Entry(self.transparent_opts, textvariable=self.replay_delay_var, width=5).grid(row=2, column=1, sticky="w")
+        ttk.Entry(self.transparent_opts, textvariable=self.replay_delay_var, width=5).grid(row=4, column=1, sticky="w")
 
         self.drop_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(self.transparent_opts, text="Active attack (DoS): silently drop every Nth chunk, N =",
-                         variable=self.drop_var).grid(row=3, column=0, sticky="w", pady=2)
+                         variable=self.drop_var).grid(row=5, column=0, sticky="w", pady=2)
         self.drop_n_var = tk.StringVar(value="4")
-        ttk.Entry(self.transparent_opts, textvariable=self.drop_n_var, width=4).grid(row=3, column=1, sticky="w")
+        ttk.Entry(self.transparent_opts, textvariable=self.drop_n_var, width=4).grid(row=5, column=1, sticky="w")
         ttk.Label(self.transparent_opts,
                   text="(dropped, not corrupted -- there is no ciphertext left for HMAC to reject, so this "
                        "attack succeeds in BOTH modes: confidentiality/integrity don't cover availability)",
                   foreground=GREY, wraplength=760, justify="left").grid(
-            row=4, column=0, columnspan=4, sticky="w", pady=(0, 2))
+            row=6, column=0, columnspan=4, sticky="w", pady=(0, 2))
 
         self.active_opts = ttk.LabelFrame(self.mitm_tab, text="Active attack (key-substitution relay only)",
                                            style="Card.TLabelframe", padding=10)
@@ -559,7 +569,7 @@ class SecureVoiceApp(tk.Tk):
             except ValueError:
                 pass  # user is mid-edit of the N / delay field; ignore until it's a valid number
 
-        for var in (self.capture_var, self.tamper_var, self.tamper_n_var,
+        for var in (self.capture_var, self.listen_live_var, self.tamper_var, self.tamper_n_var,
                     self.replay_var, self.replay_delay_var, self.drop_var, self.drop_n_var,
                     self.substitute_var):
             var.trace_add("write", _safe_sync)
@@ -767,6 +777,7 @@ class SecureVoiceApp(tk.Tk):
             return
         if hasattr(r, "tamper_every_nth"):   # TransparentRelay
             r.capture_passive = self.capture_var.get()
+            r.listen_live = self.listen_live_var.get()
             r.tamper_every_nth = int(self.tamper_n_var.get()) if self.tamper_var.get() else 0
             r.replay_last_message = self.replay_var.get()
             r.replay_delay = float(self.replay_delay_var.get())

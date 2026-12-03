@@ -34,6 +34,22 @@ file becomes the evidence for the "Results" section of the paper:
                         attack category, alongside masquerade/replay/
                         modification, which the other three hooks already
                         cover).
+  listen_live         -- plays the plaintext through THIS laptop's speakers
+                        AS IT FLOWS PAST, in real time, in addition to still
+                        relaying the untouched ciphertext onward. Only ever
+                        possible in INSECURE mode: the AES key travels
+                        unwrapped in KEYX (same exposure capture_passive's
+                        key-exposure warning already reports), and the
+                        PIN-derived DES key underneath it is recovered with
+                        the same known-plaintext-prefix brute force
+                        attacks/bruteforce.py uses offline (the leading
+                        ~silence of a real recording/call), just run live on
+                        the very first chunk of each message instead of
+                        after the fact on a saved file. In HARDENED mode the
+                        relay only ever sees ciphertext through this path --
+                        turning the toggle on there is a correct, honest
+                        no-op (logged once), never a crypto break this
+                        project doesn't actually have.
 """
 import json
 import os
@@ -41,8 +57,19 @@ import socket
 import threading
 import time
 
+from Crypto.Cipher import AES, DES
+from Crypto.Util.Padding import unpad
+
+from securevoice.attacks.bruteforce import brute_force_weak_pin
 from securevoice.config import CAPTURE_DIR
+from securevoice.crypto.kdf import derive_weak_des_key
 from securevoice.net.framing import send_msg, recv_msg, b64d, b64e
+
+# Leading silence assumption for the live known-plaintext PIN brute force --
+# identical to attacks/passive.decrypt_captured_message's default, since a
+# real recording/live call almost always starts with a brief silent frame
+# (16-bit PCM silence is 0x0000).
+_SILENCE_PREFIX = b"\x00\x00"
 
 
 class TransparentRelay:
@@ -57,6 +84,7 @@ class TransparentRelay:
         self.replay_last_message = False
         self.replay_delay = 3.0
         self.drop_every_nth = 0            # 0 = off; e.g. 4 = silently drop every 4th chunk (DoS)
+        self.listen_live = False           # live decrypt+play while relaying (insecure mode only)
 
         self.connected = False             # both real peers linked through this relay
         self.chunks_relayed = 0
@@ -71,6 +99,13 @@ class TransparentRelay:
         self._message_buffers = {"a2b": [], "b2a": []}
         self._client_sock: socket.socket | None = None
         self._upstream_sock: socket.socket | None = None
+
+        # live-listen state, reset per direction whenever a fresh KEYX is seen
+        self._live_aes_key = {"a2b": None, "b2a": None}
+        self._live_des_key = {"a2b": None, "b2a": None}
+        self._live_speaker = None           # lazily-started LiveSpeakerStreamer
+        self._warned_hardened_live_listen = False
+        self.live_listen_pcm_played = 0     # bytes actually played live -- real evidence, for tests/report
 
     def run_forever(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -101,6 +136,8 @@ class TransparentRelay:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._live_speaker is not None:
+            self._live_speaker.stop()
         for s in (self._client_sock, self._upstream_sock):
             if s is not None:
                 try:
@@ -121,6 +158,12 @@ class TransparentRelay:
                 if msg["type"] == "KEYX" and msg.get("mode") == "insecure":
                     self.on_event("WARNING", f"[{direction}] PASSIVE CAPTURE: insecure KEYX exposes "
                                               f"aes_key in the clear -> {msg['aes_key'][:24]}...")
+
+            if msg["type"] == "KEYX":
+                self._track_live_keys(direction, msg)
+
+            if msg["type"] == "CHUNK" and self.listen_live:
+                self._listen_live_handle(direction, msg)
 
             if msg["type"] == "CHUNK":
                 self._chunk_counts[direction] += 1
@@ -174,3 +217,57 @@ class TransparentRelay:
         record = {"t": time.time(), "dir": direction, **msg}
         self._capture_file.write(json.dumps(record) + "\n")
         self._capture_file.flush()
+
+    def _track_live_keys(self, direction: str, msg: dict) -> None:
+        """Runs on EVERY KEYX regardless of capture_passive, so toggling
+        listen_live on mid-session still works once the next session/
+        message starts a fresh handshake. In hardened mode the KEYX never
+        carries aes_key, so the state simply stays None for that direction
+        -- listen_live then stays a correct, honest no-op there (see
+        _listen_live_handle)."""
+        self._live_des_key[direction] = None
+        if msg.get("mode") == "insecure" and isinstance(msg.get("aes_key"), str):
+            self._live_aes_key[direction] = b64d(msg["aes_key"])
+        else:
+            self._live_aes_key[direction] = None
+
+    def _listen_live_handle(self, direction: str, msg: dict) -> None:
+        """Decrypts ONE chunk live (if the keys are known/recoverable) and
+        pushes it to this laptop's own speakers -- the relay still forwards
+        the original, untouched ciphertext to the real destination either
+        way (this method never mutates `msg`)."""
+        aes_key = self._live_aes_key[direction]
+        if aes_key is None:
+            if not self._warned_hardened_live_listen:
+                self._warned_hardened_live_listen = True
+                self.on_event("INFO", "listen_live is on, but no insecure-mode KEYX has been seen yet "
+                                       "on this relay (hardened mode never exposes a key through a "
+                                       "transparent relay -- this is correct and expected, not a bug)")
+            return
+        try:
+            ct = b64d(msg["ct"])
+            layer1 = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
+        except (ValueError, KeyError):
+            return  # not a clean AES-ECB block under this key -- stale/wrong key, skip this chunk
+
+        des_key = self._live_des_key[direction]
+        if des_key is None:
+            result = brute_force_weak_pin(layer1[:DES.block_size], _SILENCE_PREFIX)
+            if not result.found:
+                return  # this chunk's first block wasn't silence (mid-message); try again next chunk
+            des_key = derive_weak_des_key(result.pin)
+            self._live_des_key[direction] = des_key
+            self.on_event("WARNING", f"[{direction}] LIVE LISTEN: recovered PIN={result.pin} from the "
+                                      f"leading silence in {result.seconds:.3f}s -- now decrypting and "
+                                      f"playing this message live as it is relayed")
+        try:
+            pcm = unpad(DES.new(des_key, DES.MODE_ECB).decrypt(layer1), DES.block_size)
+        except ValueError:
+            return
+
+        if self._live_speaker is None:
+            from securevoice.audio_io import LiveSpeakerStreamer
+            self._live_speaker = LiveSpeakerStreamer()
+            self._live_speaker.start()
+        self._live_speaker.push(pcm)
+        self.live_listen_pcm_played += len(pcm)

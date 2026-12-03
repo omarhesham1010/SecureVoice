@@ -274,6 +274,59 @@ supports arbitrary message types) that re-runs just the KEYX step over
 the *same* TCP socket instead of closing and reconnecting it — a
 real middle ground between "reconnect" and "change anything for free".
 
+## 10. Review pass (2026-12-03): live-listen while relaying
+
+Omar asked for three things building on the existing MITM relay. Two of them
+turned out to already exist from the previous pass -- checked, confirmed
+working, and left alone rather than rebuilt:
+
+- **"Play back a saved capture"**: already there as the MITM tab's
+  "\U0001F513 Decrypt & play last passive capture (insecure mode only)" button
+  (`attacks/passive.decrypt_captured_message`) -- disabled with an honest
+  explanation in hardened mode, decrypts and plays real audio in insecure mode.
+- **"Record a fresh message and substitute it"**: already there as the Active
+  attack section's "\U0001F3A4 Record a substitute message" button -- records
+  from the MITM operator's own mic (falls back to the usual synthetic tone with
+  no hardware), saves it, and arms it as the substitution exactly like a
+  pre-chosen .wav file would be.
+
+**What was genuinely missing and is new this pass: listening LIVE while a
+message/call is still being relayed**, not only via a button afterward.
+`TransparentRelay.listen_live` (new checkbox: "\U0001F3A7 Listen live as
+messages are relayed (real time, INSECURE mode only)") decrypts each chunk
+the instant it passes through and plays it on the MITM laptop's own speakers,
+*in addition to* still forwarding the original, untouched ciphertext onward
+unmodified -- it never breaks the relay.
+
+**How this differs between the two modes, and why (important for the
+discussion -- "can the MITM always hear everything?" is a natural question,
+and the honest answer is NO):**
+- **Insecure mode**: the AES key is sent unwrapped in KEYX (same exposure the
+  existing passive-capture warning already reports), and the PIN-derived DES
+  key underneath it is recovered live via the SAME known-plaintext brute force
+  `attacks/bruteforce.py` already uses offline (assuming a message starts with
+  a brief silent frame) -- just run on the very first chunk of each message
+  instead of after the fact on a saved file. Once both keys are known for a
+  direction, every subsequent chunk of that session decrypts in real time.
+- **Hardened mode**: KEYX never carries a usable key (the bundle is
+  RSA-OAEP-wrapped), so a transparent relay -- which never runs its own
+  handshake, by definition -- has nothing to decrypt with. Turning
+  `listen_live` on there is a correct, honest no-op (logged once), never a
+  fake "we broke the crypto" result.
+
+**Verified** (`tests/test_attacks.py::TestListenLive`, 3 new tests, real
+sockets + real crypto, no mocking): in insecure mode, every byte of a real
+message sent end-to-end through the relay was decrypted and pushed to the
+live-listen path (`relay.live_listen_pcm_played == len(pcm)`) while the
+receiver still got the untouched original bytes; in hardened mode, zero bytes
+were ever "played" (no fake success); toggling `listen_live` on an
+already-running relay object needs no new relay/socket, consistent with how
+`_sync_relay_options` already applies every other toggle live. Full suite:
+69/69 pass (was 66; +3). **Still needs a human**: actually hearing real
+audio come out of real speakers during a live demo -- no test here can judge
+whether playback *sounds* right, only that the correct PCM bytes were
+produced and handed to the speaker.
+
 **Ideas for Omar/Lekaa to consider, not implemented here:**
 - A visual "chunk sequence diagram" tab showing live seq numbers
   flowing A→M→B in real time — would make the replay/drop/tamper attacks

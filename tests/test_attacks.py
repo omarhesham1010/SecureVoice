@@ -6,6 +6,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -324,6 +325,71 @@ class TestDecryptCapturedMessage(unittest.TestCase):
         finally:
             if os.path.exists(capture_path):
                 os.remove(capture_path)
+
+
+class TestListenLive(unittest.TestCase):
+    """New feature: TransparentRelay.listen_live decrypts+plays each chunk
+    in real time WHILE it is being relayed (not just a saved-capture button
+    afterward), and still forwards the untouched ciphertext either way."""
+
+    def _run_message_through_relay(self, mode, pcm, listen_live=True):
+        receiver_port = _free_port()
+        relay_listen_port = _free_port()
+
+        relay = TransparentRelay(relay_listen_port, "127.0.0.1", receiver_port, on_event=lambda *_: None)
+        relay.listen_live = listen_live
+        t_relay = threading.Thread(target=relay.run_forever, daemon=True)
+        t_relay.start()
+
+        receiver = VoiceLink("recv_live2", "sender", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        received_done = threading.Event()
+        received = {}
+
+        def _accept_and_receive():
+            receiver.listen_and_accept("127.0.0.1", receiver_port)
+            receiver.start_receiving(lambda full: (received.setdefault("pcm", full), received_done.set()))
+
+        t_recv = threading.Thread(target=_accept_and_receive, daemon=True)
+        t_recv.start()
+        time.sleep(0.5)
+
+        sender = VoiceLink("send_live2", "receiver", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        sender.connect_out("127.0.0.1", relay_listen_port)
+        sender.send_message(pcm)
+
+        self.assertTrue(received_done.wait(timeout=10), "message never arrived at the real receiver")
+        self.assertEqual(received["pcm"], pcm,
+                          "relay must still forward the untouched ciphertext regardless of listen_live")
+
+        time.sleep(0.3)  # let the live-listen decode catch up with the last chunk(s)
+        sender.close()
+        receiver.close()
+        relay.stop()
+        return relay
+
+    def test_insecure_mode_live_listen_recovers_real_pcm_while_relaying(self):
+        pcm = b"\x00\x00" + os.urandom(CHUNK_BYTES - 2)  # leading silence = known-plaintext assumption
+        relay = self._run_message_through_relay(MODE_INSECURE, pcm, listen_live=True)
+        self.assertIsNotNone(relay._live_des_key["a2b"], "should have recovered the PIN-derived DES key live")
+        self.assertEqual(relay.live_listen_pcm_played, len(pcm),
+                          "every byte of the message should have been decrypted and pushed to the speaker "
+                          "live, not just counted/logged")
+
+    def test_hardened_mode_live_listen_is_an_honest_no_op(self):
+        pcm = b"\x00\x00" + os.urandom(CHUNK_BYTES - 2)
+        relay = self._run_message_through_relay(MODE_HARDENED, pcm, listen_live=True)
+        self.assertIsNone(relay._live_aes_key["a2b"], "hardened KEYX never exposes a key to decrypt with")
+        self.assertEqual(relay.live_listen_pcm_played, 0,
+                          "must never produce fake/garbage audio in hardened mode")
+
+    def test_listen_live_off_by_default_and_toggle_needs_no_reconnect(self):
+        """The toggle must be changeable on a relay object already mid-run,
+        the same way _sync_relay_options flips tamper/replay/drop live in
+        the GUI -- no new relay/socket needed."""
+        relay = TransparentRelay(0, "127.0.0.1", 0, on_event=lambda *_: None)
+        self.assertFalse(relay.listen_live)
+        relay.listen_live = True
+        self.assertTrue(relay.listen_live)  # same object, no reconnect, no new relay instance
 
 
 if __name__ == "__main__":
