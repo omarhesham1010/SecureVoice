@@ -525,6 +525,22 @@ class SecureVoiceApp(tk.Tk):
                   foreground=GREY, wraplength=760, justify="left").grid(
             row=6, column=0, columnspan=4, sticky="w", pady=(0, 2))
 
+        ttk.Label(self.transparent_opts, text="Captured messages & live calls (play any one, any time):",
+                  foreground=GREY).grid(row=7, column=0, columnspan=4, sticky="w", pady=(10, 2))
+        passive_list_row = ttk.Frame(self.transparent_opts)
+        passive_list_row.grid(row=8, column=0, columnspan=4, sticky="we")
+        self.passive_items_list = tk.Listbox(passive_list_row, height=6, font=("Consolas", 9))
+        self.passive_items_list.pack(side="left", fill="x", expand=True)
+        passive_btns = ttk.Frame(passive_list_row)
+        passive_btns.pack(side="left", padx=(8, 0))
+        ttk.Button(passive_btns, text="▶  Play", command=self._play_selected_passive_item).pack(fill="x", pady=(0, 4))
+        ttk.Button(passive_btns, text="Refresh", command=self._refresh_passive_items).pack(fill="x", pady=(0, 4))
+        self.passive_include_disk_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(passive_btns, text="include past sessions\n(captures/*.jsonl)",
+                         variable=self.passive_include_disk_var,
+                         command=self._refresh_passive_items).pack(fill="x")
+        self._passive_item_rows: list[dict] = []   # parallel to passive_items_list rows
+
         self.active_opts = ttk.LabelFrame(self.mitm_tab, text="Active attack (key-substitution relay only)",
                                            style="Card.TLabelframe", padding=10)
         self.active_opts.pack(fill="x", pady=(0, 10))
@@ -558,6 +574,37 @@ class SecureVoiceApp(tk.Tk):
                        "only the full key-substitution relay ever holds a real session key.",
                   foreground=GREY, wraplength=760, justify="left").grid(
             row=4, column=0, columnspan=3, sticky="w")
+
+        ttk.Label(self.active_opts,
+                  text="Intercepted messages (always fully decrypted here -- listen to the ORIGINAL at your "
+                       "leisure, then pick what the receiver gets instead):",
+                  foreground=GREY).grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 2))
+        active_list_row = ttk.Frame(self.active_opts)
+        active_list_row.grid(row=6, column=0, columnspan=3, sticky="we")
+        self.active_items_list = tk.Listbox(active_list_row, height=6, font=("Consolas", 9))
+        self.active_items_list.pack(side="left", fill="x", expand=True)
+        active_btns = ttk.Frame(active_list_row)
+        active_btns.pack(side="left", padx=(8, 0))
+        ttk.Button(active_btns, text="▶  Play original", command=self._play_selected_active_item).pack(fill="x", pady=(0, 4))
+        ttk.Button(active_btns, text="Refresh", command=self._refresh_active_items).pack(fill="x")
+
+        sub_choice = ttk.Frame(self.active_opts)
+        sub_choice.grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(sub_choice, text="For the NEXT intercepted message, forward:").pack(side="left")
+        self.substitute_once_var = tk.BooleanVar(value=False)
+        ttk.Button(sub_choice, text="(a) Let it through unmodified",
+                   command=self._substitute_choice_passthrough).pack(side="left", padx=(8, 4))
+        ttk.Button(sub_choice, text="(b) Record new now, then substitute",
+                   command=self._substitute_choice_record_now).pack(side="left", padx=4)
+        ttk.Button(sub_choice, text="(c) Use a pre-recorded .wav, once",
+                   command=self._substitute_choice_use_existing_once).pack(side="left", padx=4)
+        ttk.Label(self.active_opts,
+                  text="(a)/(b)/(c) act on just the next message then revert to passthrough; the sticky "
+                       "'Replace every intercepted message' checkbox above still applies to every message "
+                       "until unchecked, for the original always-on demo behavior.",
+                  foreground=GREY, wraplength=760, justify="left").grid(
+            row=8, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self._active_item_rows: list[dict] = []   # parallel to active_items_list rows
         self._on_relay_type_change()
 
         # Push every toggle straight into the running relay object (if any) the
@@ -1328,6 +1375,8 @@ class SecureVoiceApp(tk.Tk):
                                          + (f"   |   last heard: {r.last_label}" if r.last_label else ""))
         else:
             self.mitm_link_var.set("waiting for Sender to connect ...")
+        self._refresh_passive_items()
+        self._refresh_active_items()
         self.after(400, self._poll_mitm_stats)
 
     def _play_last_intercepted(self):
@@ -1341,6 +1390,120 @@ class SecureVoiceApp(tk.Tk):
             self.log("WARNING", f"ACTIVE ATTACK: played back last intercepted {r.last_label} message live")
         else:
             messagebox.showinfo("Nothing intercepted yet", "No message has been intercepted yet.")
+
+    # -- Browsable passive-capture list (ask #2) ------------------------------
+
+    def _refresh_passive_items(self) -> None:
+        self.passive_items_list.delete(0, "end")
+        self._passive_item_rows = []
+        r = self.relay
+        if r is not None and hasattr(r, "list_items") and hasattr(r, "tamper_every_nth"):
+            for it in r.list_items():
+                self._passive_item_rows.append({"live": True, "id": it["id"]})
+                lock = "" if it["decryptable"] else it["reason"]
+                self.passive_items_list.insert(
+                    "end", f"[live] #{it['id']}  {it['dir']}  {it['n_chunks']} chunks  {lock}")
+        if self.passive_include_disk_var.get():
+            for fname in sorted((f for f in os.listdir(CAPTURE_DIR)
+                                  if f.startswith("relay_capture_") and f.endswith(".jsonl")), reverse=True):
+                fpath = os.path.join(CAPTURE_DIR, fname)
+                try:
+                    for i, it in enumerate(passive_mod.list_capture_items(fpath)):
+                        self._passive_item_rows.append({"live": False, "path": fpath, "index": i})
+                        lock = "" if it["decryptable"] else it["reason"]
+                        self.passive_items_list.insert(
+                            "end", f"[{fname}] {it['dir']}  {it['n_chunks']} chunks  {lock}")
+                except (OSError, ValueError, KeyError):
+                    continue
+
+    def _play_selected_passive_item(self) -> None:
+        sel = self.passive_items_list.curselection()
+        if not sel:
+            return
+        row = self._passive_item_rows[sel[0]]
+        if row["live"]:
+            r = self.relay
+            if r is None or not r.play_item(row["id"]):
+                messagebox.showinfo("Can't play this item", "🔒 encrypted, no key recovered (hardened mode, "
+                                                              "or key not exposed) -- this is expected, not a bug.")
+            else:
+                self.log("WARNING", f"PASSIVE CAPTURE: played back live-session item #{row['id']}")
+        else:
+            items = passive_mod.list_capture_items(row["path"])
+            it = items[row["index"]]
+            if not it["decryptable"]:
+                messagebox.showinfo("Can't decrypt", it["reason"])
+                return
+            audio_io.play_pcm(it["pcm"])
+            self.log("WARNING", f"PASSIVE CAPTURE: played back a {it['dir']} item from {row['path']}")
+
+    # -- Browsable intercepted-message list + per-message substitution (ask #3)
+
+    def _refresh_active_items(self) -> None:
+        self.active_items_list.delete(0, "end")
+        self._active_item_rows = []
+        r = self.relay
+        if r is not None and hasattr(r, "list_items") and hasattr(r, "intercepted_count"):
+            for it in r.list_items():
+                self._active_item_rows.append(it["id"])
+                self.active_items_list.insert("end", f"#{it['id']}  {it['label']}")
+
+    def _play_selected_active_item(self) -> None:
+        sel = self.active_items_list.curselection()
+        r = self.relay
+        if not sel or r is None or not hasattr(r, "play_item"):
+            return
+        item_id = self._active_item_rows[sel[0]]
+        if r.play_item(item_id):
+            self.log("WARNING", f"ACTIVE ATTACK: operator listened to the ORIGINAL intercepted item #{item_id} "
+                                 f"before deciding what to substitute it with")
+
+    def _substitute_choice_passthrough(self) -> None:
+        r = self.relay
+        self.substitute_var.set(False)
+        if r is not None and hasattr(r, "substitute_path"):
+            r.substitute_path = None
+            r.substitute_once = False
+        self.log("INFO", "ACTIVE ATTACK: next intercepted message will be forwarded unmodified (choice a)")
+
+    def _substitute_choice_record_now(self) -> None:
+        """Records a brand-new replacement right now, then arms it as a
+        ONE-SHOT substitution for the very next intercepted message (choice
+        b) -- recording happens up front, same as the existing 'Record a
+        substitute message' button, because the relay thread can't pause a
+        live socket mid-flight to record interactively."""
+        def _after_record(path):
+            r = self.relay
+            self.substitute_path_var.set(path)
+            self.substitute_var.set(False)   # keep the sticky checkbox off
+            if r is not None and hasattr(r, "substitute_path"):
+                r.substitute_path = path
+                r.substitute_once = True
+            self.log("WARNING", f"ACTIVE ATTACK: recorded {path} and armed it as a one-shot substitute "
+                                 f"for the next intercepted message (choice b)")
+        self._record_substitute_for(_after_record)
+
+    def _substitute_choice_use_existing_once(self) -> None:
+        path = filedialog.askopenfilename(title="Choose replacement .wav", initialdir=RECEIVED_DIR,
+                                           filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")])
+        if not path:
+            return
+        r = self.relay
+        self.substitute_path_var.set(path)
+        self.substitute_var.set(False)
+        if r is not None and hasattr(r, "substitute_path"):
+            r.substitute_path = path
+            r.substitute_once = True
+        self.log("WARNING", f"ACTIVE ATTACK: armed {path} as a one-shot substitute for the next "
+                             f"intercepted message (choice c)")
+
+    def _record_substitute_for(self, on_done) -> None:
+        def _run():
+            pcm = audio_io.record_pcm(MAX_MESSAGE_SECONDS, stop_event=threading.Event())
+            path = os.path.join(CAPTURE_DIR, f"substitute_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+            audio_io.save_wav(path, pcm)
+            self.after(0, lambda: on_done(path))
+        threading.Thread(target=_run, daemon=True).start()
 
     def _run_passive_analysis(self):
         files = sorted(
