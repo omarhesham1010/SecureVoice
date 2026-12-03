@@ -107,6 +107,17 @@ class TransparentRelay:
         self._warned_hardened_live_listen = False
         self.live_listen_pcm_played = 0     # bytes actually played live -- real evidence, for tests/report
 
+        # Browsable passive-capture list ("ask #2"): every message AND live
+        # call this relay has seen this run, independent of listen_live --
+        # only capture_passive gates this, so the list is always populated
+        # whenever the operator wants evidence, not only while actively
+        # listening live. Each item: {id, dir, t, n_chunks, decryptable,
+        # pcm, reason}; pcm is None (and reason explains why) whenever the
+        # message can't actually be decrypted, same honest distinction
+        # _listen_live_handle already draws for the live-listen toggle.
+        self.captured_items: list[dict] = []
+        self._item_seq = 0
+
     def run_forever(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -179,6 +190,9 @@ class TransparentRelay:
                 if self.tamper_every_nth and self._chunk_counts[direction] % self.tamper_every_nth == 0:
                     msg = self._tamper(msg, direction)
                     self.tampered_count += 1
+
+            if msg["type"] == "END" and self.capture_passive and self._message_buffers[direction]:
+                self._finalize_captured_item(direction, list(self._message_buffers[direction]))
 
             if msg["type"] == "END" and self.replay_last_message and self._message_buffers[direction]:
                 buffered = list(self._message_buffers[direction])
@@ -271,3 +285,61 @@ class TransparentRelay:
             self._live_speaker.start()
         self._live_speaker.push(pcm)
         self.live_listen_pcm_played += len(pcm)
+
+    def _finalize_captured_item(self, direction: str, chunks: list[dict]) -> None:
+        """Turns one just-completed message/live-call (a KEYX-to-END run of
+        CHUNKs on `direction`) into one browsable list entry. Reuses the
+        same key material _listen_live_handle tracks (aes_key exposed only
+        in insecure-mode KEYX; DES key recovered via the known-plaintext PIN
+        brute force on the item's own first chunk) -- but, unlike
+        listen_live, this runs for EVERY captured item regardless of the
+        listen_live toggle, so the list is always complete whenever
+        capture_passive is on. Honestly marks the item as locked when the
+        key isn't available (hardened mode) rather than faking playback."""
+        self._item_seq += 1
+        item = {
+            "id": self._item_seq, "dir": direction, "t": time.time(),
+            "n_chunks": len(chunks), "decryptable": False, "pcm": None,
+            "reason": "🔒 encrypted, no key recovered (hardened mode, or key not exposed)",
+        }
+        aes_key = self._live_aes_key[direction]
+        if aes_key is not None:
+            try:
+                des_key = self._live_des_key[direction]
+                cts = [b64d(m["ct"]) for m in chunks]
+                if des_key is None:
+                    layer1_first = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(cts[0]), AES.block_size)
+                    result = brute_force_weak_pin(layer1_first[:DES.block_size], _SILENCE_PREFIX)
+                    if result.found:
+                        des_key = derive_weak_des_key(result.pin)
+                        self._live_des_key[direction] = des_key
+                if des_key is not None:
+                    pcm_chunks = []
+                    for ct in cts:
+                        layer1 = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
+                        pcm_chunks.append(unpad(DES.new(des_key, DES.MODE_ECB).decrypt(layer1), DES.block_size))
+                    item["pcm"] = b"".join(pcm_chunks)
+                    item["decryptable"] = True
+                    item["reason"] = None
+            except (ValueError, KeyError):
+                item["reason"] = "🔒 encrypted, no key recovered (decrypt attempt failed)"
+        self.captured_items.append(item)
+
+    def list_items(self) -> list[dict]:
+        """Metadata only (no pcm) for the GUI's passive-capture Listbox."""
+        return [{k: v for k, v in it.items() if k != "pcm"} for it in self.captured_items]
+
+    def get_item_pcm(self, item_id: int) -> bytes | None:
+        for it in self.captured_items:
+            if it["id"] == item_id:
+                return it["pcm"]
+        return None
+
+    def play_item(self, item_id: int) -> bool:
+        pcm = self.get_item_pcm(item_id)
+        if not pcm:
+            return False
+        from securevoice.audio_io import play_pcm
+        play_pcm(pcm)
+        self.on_event("WARNING", f"PASSIVE CAPTURE: operator played back captured item #{item_id}")
+        return True

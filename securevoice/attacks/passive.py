@@ -217,6 +217,79 @@ def decrypt_captured_message(capture_path: str, direction: str,
     return full
 
 
+def list_capture_items(path: str, pin_known_plaintext_prefix: bytes = b"\x00\x00") -> list[dict]:
+    """Groups one on-disk relay_capture_*.jsonl file into discrete browsable
+    items -- one per KEYX-to-END run of CHUNKs on a given direction, which is
+    exactly how net/relay_transparent.TransparentRelay.captured_items groups
+    its own live-session items, so the GUI's passive-capture list can show
+    items from *past* sessions (this file) and the *current* session
+    (the relay's own in-memory list) in one uniform shape.
+
+    Each returned dict: {"source": path, "dir", "t", "n_chunks",
+    "decryptable": bool, "pcm": bytes|None, "reason": str|None}.
+
+    Decryption reuses decrypt_captured_message's exact approach (insecure-
+    mode key exposure + PIN brute force on the message's own first chunk) --
+    it is attempted per direction once (the AES key and PIN are constant for
+    as long as a KEYX stays in force) and reused across every message on
+    that direction, never faked when hardened mode makes it impossible."""
+    from Crypto.Util.Padding import unpad
+    from Crypto.Cipher import AES, DES
+    from securevoice.attacks.bruteforce import brute_force_weak_pin
+    from securevoice.crypto.kdf import derive_weak_des_key
+
+    records = load_capture(path)
+    items: list[dict] = []
+    aes_key = {"a2b": None, "b2a": None}
+    des_key = {"a2b": None, "b2a": None}
+    buf: dict[str, list[bytes]] = {"a2b": [], "b2a": []}
+    start_t: dict[str, float | None] = {"a2b": None, "b2a": None}
+
+    for r in records:
+        d = r.get("dir")
+        if d not in ("a2b", "b2a"):
+            continue
+        if r.get("type") == "KEYX":
+            aes_key[d] = base64.b64decode(r["aes_key"]) if r.get("mode") == "insecure" and "aes_key" in r else None
+            des_key[d] = None
+        elif r.get("type") == "CHUNK":
+            if start_t[d] is None:
+                start_t[d] = r.get("t")
+            buf[d].append(base64.b64decode(r["ct"]))
+        elif r.get("type") == "END":
+            cts = buf[d]
+            buf[d] = []
+            t0 = start_t[d]
+            start_t[d] = None
+            if not cts:
+                continue
+            pcm, reason = None, "🔒 encrypted, no key recovered (hardened mode, or key not exposed)"
+            if aes_key[d] is not None:
+                try:
+                    if des_key[d] is None:
+                        layer1_first = unpad(AES.new(aes_key[d], AES.MODE_ECB).decrypt(cts[0]), AES.block_size)
+                        res = brute_force_weak_pin(layer1_first[:DES.block_size], pin_known_plaintext_prefix)
+                        if res.found:
+                            des_key[d] = derive_weak_des_key(res.pin)
+                    if des_key[d] is not None:
+                        chunks = []
+                        for ct in cts:
+                            layer1 = unpad(AES.new(aes_key[d], AES.MODE_ECB).decrypt(ct), AES.block_size)
+                            chunks.append(unpad(DES.new(des_key[d], DES.MODE_ECB).decrypt(layer1), DES.block_size))
+                        pcm = b"".join(chunks)
+                        reason = None
+                except (ValueError, KeyError):
+                    pcm, reason = None, "🔒 encrypted, no key recovered (decrypt attempt failed)"
+            total_bytes = r.get("len")
+            if pcm is not None and isinstance(total_bytes, int) and 0 <= total_bytes <= len(pcm):
+                pcm = pcm[:total_bytes]
+            items.append({
+                "source": path, "dir": d, "t": t0, "n_chunks": len(cts),
+                "decryptable": pcm is not None, "pcm": pcm, "reason": reason,
+            })
+    return items
+
+
 def format_report(path: str) -> str:
     records = load_capture(path)
     lines = [f"Passive analysis of {path}  ({len(records)} captured messages)", "-" * 60]
