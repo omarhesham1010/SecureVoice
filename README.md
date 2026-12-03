@@ -343,4 +343,105 @@ produced and handed to the speaker.
   conceptually at session level, not simply monotonic across
   reconnects) — worth one paragraph in the IEEE writeup explicitly
   stating the threat model boundary (a reconnect resets sequence state)
+
+## 11. Review pass (2026-12-03): browsable message lists in both MITM sections
+
+**Tab-by-tab status check (as asked: "review the state of recorded messages
+and live call in every tab, especially the MITM one")** — everything was
+found genuinely working, nothing was broken:
+- **Call tab**: push-to-talk messages and live calls both work; a finished
+  live call is already reassembled into one WAV and added to
+  "Received messages (play again anytime)" via `_stop_live_speaker
+  (save_history=True)` — this is the exact pattern the two new lists below
+  copy for the MITM tab.
+- **MITM tab**: the transparent relay's passive capture and the active
+  relay's key substitution both still work exactly as section 10 described.
+  The one real gap (not a bug, a missing feature) was that both sections
+  could only ever show the *single latest* item, one button at a time —
+  that is what this pass adds.
+- **Ciphers Lab / Log tabs**: unaffected by this pass, still work as before.
+
+**Ask #2 — a real browsable list in the passive section.** The "Passive +
+active hooks" box now has a Listbox, "Captured messages & live calls",
+instead of only the old one-shot "Decrypt & play last passive capture"
+button (kept working, unchanged, for anyone used to it — folding it away
+felt like removing a feature rather than improving one). `TransparentRelay`
+now builds one list entry (`captured_items`) for every KEYX→CHUNK*→END run
+on either direction, *whenever `capture_passive` is on* — independent of
+the `listen_live` toggle, so the list is always complete even if the
+operator never flipped live-listen on. A live call is one long run with no
+intermediate END, so it naturally becomes exactly one entry (its chunks
+concatenated into one clip), the same "one call = one playable item" idea
+the Call tab's own history list already uses. Checking "include past
+sessions (captures/*.jsonl)" also lists every message from every
+`relay_capture_*.jsonl` file on disk (new `attacks.passive.list_capture_items`),
+grouped the identical way, so a previous rehearsal's captures are browsable
+too, not just the current run.
+
+**Ask #3 — the same kind of list in the active section, plus a real
+per-message substitution choice.** The "Active attack" box now has its own
+Listbox, "Intercepted messages", backed by `ActiveKeySubRelay.intercepted_items`
+— every message the relay has fully decrypted this run, always playable
+on demand via "▶ Play original" (unlike the passive case, the active relay
+*always* has the real keys, by design, in both modes). Three buttons —
+"(a) Let it through unmodified", "(b) Record new now, then substitute",
+"(c) Use a pre-recorded .wav, once" — arm `substitute_path`/the new
+`substitute_once` flag for exactly the *next* intercepted message, then it
+auto-reverts to passthrough; the original sticky "Replace every intercepted
+message" checkbox is untouched and still applies to every message until
+unchecked, for the original always-on demo behavior. Honest limitation,
+stated plainly rather than hidden: substitution can only ever act on the
+*next* message, never retroactively on one already forwarded — exactly the
+real capability of a live MITM (a packet already relayed can't be unsent).
+
+**The hardened-vs-insecure distinction, restated in the new list's context
+(the likely instructor question: "can the MITM always browse/hear
+everything?")** — still NO, and the new list makes this vivid instead of
+hiding it: in the passive list, every entry that can't actually be
+decrypted (hardened mode, or no key exposure) shows
+"🔒 encrypted, no key recovered" instead of audio, and "▶ Play" on one of
+those correctly refuses rather than faking playback. In the active list,
+every entry is always decryptable in both modes, because the active relay
+runs its own handshake and holds real session keys to both peers by
+design — that is the whole point of a textbook active (not passive) MITM.
+
+**Everything stays changeable live, no reconnect needed**, consistent with
+`_sync_relay_options`: the Refresh buttons just re-read `list_items()` off
+the already-running relay object, and the three substitution-choice buttons
+write straight onto `self.relay.substitute_path`/`substitute_once` the same
+way the existing checkbox already did.
+
+**Verified** (`tests/test_attacks.py`, 5 new tests, real sockets + real
+crypto + real on-disk capture files, no mocking):
+- the passive list contains every relayed message (not just the latest),
+  each one's `get_item_pcm` returns that exact item's correctly decrypted
+  PCM in insecure mode, and is honestly locked with a reason string (never
+  fake audio) in hardened mode;
+- browsing a *past session's* `.jsonl` file (`list_capture_items`) recovers
+  byte-for-byte the same audio `decrypt_captured_message` already proves
+  correct for the old "latest capture" button;
+- the active list grows with every intercepted message and
+  `get_item_pcm`/`play_item` work on demand for any of them, not just the
+  last one;
+- arming `substitute_once` changes the receiver's *next* message to the
+  substitute, automatically disarms itself afterward, the message after
+  that goes through unmodified again, and the original (pre-substitution)
+  audio stays listenable in the list the whole time — all without any new
+  connection/handshake.
+
+Full suite: **74/74 pass (was 69; +5)**.
+
+**Still needs a human, and exactly why:** actually hearing the right audio
+come out of real speakers for a chosen list entry — this sandboxed
+environment has no real microphone/speaker hardware, so every assertion
+above is about the PCM *bytes* being correct (byte-for-byte equality with
+the real original), never about how it sounds; and a real 3-laptop demo
+run of the full passive-list/active-list/substitution-choice flow together
+in one sitting, which no automated test here can stand in for.
+
+**Commits made this pass** (local only, not pushed — someone else reviews
+and pushes): see `git log` for the exact incremental commits adding
+`attacks.passive.list_capture_items`, the `TransparentRelay`/
+`ActiveKeySubRelay` list+substitution-choice backend hooks, the GUI
+Listboxes and handlers, the new tests, and this README section.
   so a question about it in the discussion isn't a surprise.
