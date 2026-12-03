@@ -16,7 +16,7 @@ from Crypto.Cipher import DES
 from securevoice.attacks.bruteforce import brute_force_weak_pin, estimate_real_des_time
 from securevoice.attacks.passive import (
     load_capture, key_exposure_scan, entropy_report, ecb_pattern_scan, traffic_analysis_report,
-    decrypt_captured_message,
+    decrypt_captured_message, list_capture_items,
 )
 from securevoice.crypto.kdf import derive_weak_des_key
 from securevoice.net.framing import b64e
@@ -390,6 +390,189 @@ class TestListenLive(unittest.TestCase):
         self.assertFalse(relay.listen_live)
         relay.listen_live = True
         self.assertTrue(relay.listen_live)  # same object, no reconnect, no new relay instance
+
+
+class TestPassiveCapturedItemsList(unittest.TestCase):
+    """Ask #2: the passive-capture list must contain every relayed message
+    AND live call, each independently playable (decrypt-if-possible), with
+    honest "no key recovered" reporting in hardened mode -- not just the
+    single "latest capture" button."""
+
+    def _run_messages_through_relay(self, mode, pcms):
+        receiver_port = _free_port()
+        relay_listen_port = _free_port()
+
+        relay = TransparentRelay(relay_listen_port, "127.0.0.1", receiver_port, on_event=lambda *_: None)
+        relay.capture_passive = True
+        t_relay = threading.Thread(target=relay.run_forever, daemon=True)
+        t_relay.start()
+
+        receiver = VoiceLink("recv_items", "sender", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        received = []
+        got = threading.Event()
+
+        def _on_msg(full):
+            received.append(full)
+            if len(received) == len(pcms):
+                got.set()
+
+        def _accept_and_receive():
+            receiver.listen_and_accept("127.0.0.1", receiver_port)
+            receiver.start_receiving(_on_msg)
+
+        t_recv = threading.Thread(target=_accept_and_receive, daemon=True)
+        t_recv.start()
+        time.sleep(0.5)
+
+        sender = VoiceLink("send_items", "receiver", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        sender.connect_out("127.0.0.1", relay_listen_port)
+        for pcm in pcms:
+            sender.send_message(pcm)
+            time.sleep(0.3)  # let each message's END finalize before the next one starts
+
+        self.assertTrue(got.wait(timeout=10), "not every message arrived at the real receiver")
+        time.sleep(0.3)
+
+        sender.close()
+        receiver.close()
+        relay.stop()
+        return relay
+
+    def test_live_session_list_contains_every_message_and_is_playable_in_insecure_mode(self):
+        pcm1 = b"\x00\x00" + os.urandom(CHUNK_BYTES - 2)
+        pcm2 = b"\x00\x00" + os.urandom(CHUNK_BYTES * 2 - 2)
+        relay = self._run_messages_through_relay(MODE_INSECURE, [pcm1, pcm2])
+        items = relay.list_items()
+        self.assertEqual(len(items), 2, "list must contain every relayed message, not just the latest")
+        for it, expected in zip(items, [pcm1, pcm2]):
+            self.assertTrue(it["decryptable"])
+            self.assertEqual(relay.get_item_pcm(it["id"]), expected,
+                              "selecting+playing item N must return item N's own decrypted PCM")
+
+    def test_live_session_list_honestly_locked_in_hardened_mode(self):
+        pcm = b"\x00\x00" + os.urandom(CHUNK_BYTES - 2)
+        relay = self._run_messages_through_relay(MODE_HARDENED, [pcm])
+        items = relay.list_items()
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0]["decryptable"])
+        self.assertIsNotNone(items[0]["reason"])
+        self.assertIsNone(relay.get_item_pcm(items[0]["id"]), "must never fake playback in hardened mode")
+        self.assertFalse(relay.play_item(items[0]["id"]))
+
+    def test_disk_capture_file_items_match_decrypt_captured_message(self):
+        """Browsing a PAST session's .jsonl file must recover the same exact
+        audio decrypt_captured_message already proves correct for the
+        'latest capture' button -- same crypto, just grouped per message."""
+        pcm = b"\x00\x00" + os.urandom(CHUNK_BYTES - 2)
+        relay = self._run_messages_through_relay(MODE_INSECURE, [pcm])
+        capture_path = relay._capture_path
+        try:
+            items = list_capture_items(capture_path)
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0]["decryptable"])
+            self.assertEqual(items[0]["pcm"], pcm)
+            self.assertEqual(items[0]["pcm"], decrypt_captured_message(capture_path, direction="a2b"))
+        finally:
+            if os.path.exists(capture_path):
+                os.remove(capture_path)
+
+
+class TestActiveRelayInterceptedItemsAndSubstitutionChoice(unittest.TestCase):
+    """Ask #3: every intercepted message must be listed and playable on
+    demand (always decryptable here, by design), and the per-message
+    substitute_once mechanism must actually change what the receiver gets
+    for exactly the next message, then revert to passthrough -- all live,
+    no new connection/handshake."""
+
+    def _wire_up(self, mode):
+        receiver_port = _free_port()
+        relay_listen_port = _free_port()
+
+        receiver = VoiceLink("recv_sub", "mitm", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        received = []
+        got = threading.Event()
+
+        def _on_msg(full):
+            received.append(full)
+            got.set()
+
+        def _accept_and_receive():
+            receiver.listen_and_accept("127.0.0.1", receiver_port)
+            receiver.start_receiving(_on_msg)
+
+        t_recv = threading.Thread(target=_accept_and_receive, daemon=True)
+        t_recv.start()
+        time.sleep(0.2)
+
+        relay = ActiveKeySubRelay("127.0.0.1", receiver_port, relay_listen_port, mode,
+                                   on_event=lambda *_: None, on_fingerprint=lambda *_: True)
+        t_relay = threading.Thread(target=relay.run, daemon=True)
+        t_relay.start()
+
+        sender = VoiceLink("send_sub", "mitm", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
+        time.sleep(0.5)
+        sender.connect_out("127.0.0.1", relay_listen_port)
+        return relay, sender, receiver, received, got
+
+    def test_intercepted_items_list_grows_and_each_is_playable_on_demand(self):
+        relay, sender, receiver, received, got = self._wire_up(MODE_HARDENED)
+        pcm1 = os.urandom(CHUNK_BYTES + 12)
+        sender.send_message(pcm1)
+        self.assertTrue(got.wait(timeout=10))
+        got.clear()
+
+        items = relay.list_items()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(relay.get_item_pcm(items[0]["id"]), pcm1,
+                          "operator must be able to fetch the REAL original audio for a given intercepted item")
+        self.assertTrue(relay.play_item(items[0]["id"]))
+
+        pcm2 = os.urandom(CHUNK_BYTES + 22)
+        sender.send_message(pcm2)
+        self.assertTrue(got.wait(timeout=10))
+        self.assertEqual(len(relay.list_items()), 2, "list must grow with every new intercepted message")
+
+        sender.close(); receiver.close(); relay.close()
+
+    def test_substitute_once_changes_only_the_next_message_then_reverts(self):
+        import tempfile as _tempfile
+        from securevoice import audio_io as _audio_io
+
+        relay, sender, receiver, received, got = self._wire_up(MODE_HARDENED)
+
+        fd, wav_path = _tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        substitute_pcm = os.urandom(4000)
+        _audio_io.save_wav(wav_path, substitute_pcm)
+        try:
+            # Choice (c): arm a pre-recorded wav for exactly the next message.
+            relay.substitute_path = wav_path
+            relay.substitute_once = True
+
+            real_pcm_1 = os.urandom(CHUNK_BYTES + 5)
+            sender.send_message(real_pcm_1)
+            self.assertTrue(got.wait(timeout=10))
+            got.clear()
+            self.assertEqual(received[-1], substitute_pcm,
+                              "receiver must get the substitute, not the real message, while armed")
+            self.assertIsNone(relay.substitute_path, "one-shot substitution must disarm itself after one message")
+            self.assertFalse(relay.substitute_once)
+
+            # Choice (a): next message, with no connection/handshake, is unmodified again.
+            real_pcm_2 = os.urandom(CHUNK_BYTES + 6)
+            sender.send_message(real_pcm_2)
+            self.assertTrue(got.wait(timeout=10))
+            self.assertEqual(received[-1], real_pcm_2, "after the one-shot is consumed, must forward real audio")
+
+            # The intercepted-items list keeps the real original for both messages,
+            # even the one that was substituted -- the operator can still listen to it.
+            items = relay.list_items()
+            self.assertEqual(len(items), 2)
+            self.assertEqual(relay.get_item_pcm(items[0]["id"]), real_pcm_1,
+                              "the ORIGINAL must remain listenable even though it was substituted on the wire")
+        finally:
+            os.remove(wav_path)
+            sender.close(); receiver.close(); relay.close()
 
 
 if __name__ == "__main__":
