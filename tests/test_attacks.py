@@ -426,9 +426,15 @@ class TestPassiveCapturedItemsList(unittest.TestCase):
 
         sender = VoiceLink("send_items", "receiver", mode, on_fingerprint=_always_trust, on_event=lambda *_: None)
         sender.connect_out("127.0.0.1", relay_listen_port)
-        for pcm in pcms:
+        for i, pcm in enumerate(pcms):
             sender.send_message(pcm)
-            time.sleep(0.3)  # let each message's END finalize before the next one starts
+            # Wait for THIS message's item to actually finalize (rather than a
+            # fixed sleep) before sending the next one -- avoids flakiness
+            # under system load, where a short fixed delay isn't always
+            # enough for the relay thread to process the END and decrypt.
+            deadline = time.time() + 10
+            while time.time() < deadline and len(relay.captured_items) <= i:
+                time.sleep(0.02)
 
         self.assertTrue(got.wait(timeout=10), "not every message arrived at the real receiver")
         time.sleep(0.3)
