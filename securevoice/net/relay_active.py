@@ -40,8 +40,22 @@ class ActiveKeySubRelay:
         self.connected = False
         self.intercepted_count = 0
         self.substitute_path: str | None = None   # set by the GUI: replace every forwarded message with this .wav
+        self.substitute_once = False               # if True, substitute_path is consumed after ONE message then cleared
         self.last_pcm: bytes | None = None         # most recently decrypted plaintext, for the "listen live" button
         self.last_label: str | None = None         # which direction it came from ("A->B" / "B->A")
+
+        # Browsable intercepted-message list ("ask #3"): every message this
+        # relay has fully decrypted this run, always playable on demand --
+        # the active relay has the real keys to both sides by design, so
+        # (unlike the passive relay) there is never a "can't decrypt" case
+        # here. The operator can listen to each ORIGINAL message at their
+        # leisure before deciding what substitute_path/substitute_once
+        # should do to the *next* message -- substitution can only ever act
+        # going forward, never retroactively on a message already forwarded
+        # (that is the real capability of a live MITM: you can't un-send a
+        # packet already relayed).
+        self.intercepted_items: list[dict] = []
+        self._item_seq = 0
         # Bug fix: this relay used to only hook on_message_pcm, so a message
         # was fully decrypted+buffered THEN re-sent as one block at END --
         # fine for a short push-to-talk message, but for a live call (no
@@ -116,6 +130,8 @@ class ActiveKeySubRelay:
                                   f"({len(pcm)} bytes of raw audio) -> saved to {path}")
         self.last_pcm = pcm
         self.last_label = label
+        self._item_seq += 1
+        self.intercepted_items.append({"id": self._item_seq, "label": label, "t": time.time(), "pcm": pcm})
 
         if self._live_forwarded[label]:
             # Already relayed live, chunk-by-chunk; on_end (always fires,
@@ -134,6 +150,9 @@ class ActiveKeySubRelay:
             except OSError as e:
                 self.on_event("WARNING", f"could not load substitute file {self.substitute_path}: {e}, "
                                           f"forwarding the real message instead")
+            if self.substitute_once:
+                self.substitute_path = None
+                self.substitute_once = False
 
         outgoing_link.send_message(out_pcm)
 
@@ -166,6 +185,25 @@ class ActiveKeySubRelay:
         play_pcm(self.last_pcm)
         self.on_event("WARNING", f"ACTIVE ATTACK: operator played back the last intercepted "
                                   f"{self.last_label} message live through the MITM laptop's speakers")
+        return True
+
+    def list_items(self) -> list[dict]:
+        """Metadata only (no pcm) for the GUI's intercepted-message Listbox."""
+        return [{k: v for k, v in it.items() if k != "pcm"} for it in self.intercepted_items]
+
+    def get_item_pcm(self, item_id: int) -> bytes | None:
+        for it in self.intercepted_items:
+            if it["id"] == item_id:
+                return it["pcm"]
+        return None
+
+    def play_item(self, item_id: int) -> bool:
+        pcm = self.get_item_pcm(item_id)
+        if not pcm:
+            return False
+        from securevoice.audio_io import play_pcm
+        play_pcm(pcm)
+        self.on_event("WARNING", f"ACTIVE ATTACK: operator played back original intercepted item #{item_id}")
         return True
 
     def close(self) -> None:
