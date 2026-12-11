@@ -80,6 +80,7 @@ class SecureVoiceApp(tk.Tk):
         self.minsize(900, 520)
         self.configure(bg=PANEL_BG)
 
+        self.accent, self.accent_bg = ROLE_COLORS.get(default_role or "Sender", (ACCENT, ACCENT_BG))
         self._setup_style()
 
         self.events: "queue.Queue[tuple[str, str]]" = queue.Queue()
@@ -104,46 +105,47 @@ class SecureVoiceApp(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
+        accent, accent_bg = self.accent, self.accent_bg
         style.configure(".", font=("Segoe UI", 10), background=PANEL_BG, foreground=TEXT,
-                        bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, focuscolor=ACCENT,
-                        selectbackground=ACCENT_BG, selectforeground=TEXT, troughcolor=INPUT_BG,
+                        bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, focuscolor=accent,
+                        selectbackground=accent_bg, selectforeground=TEXT, troughcolor=INPUT_BG,
                         arrowcolor=TEXT)
         style.configure("Header.TFrame", background=HEADER_BG)
-        style.configure("Header.TLabel", background=HEADER_BG, font=("Segoe UI", 16, "bold"))
+        style.configure("Header.TLabel", background=HEADER_BG, foreground=accent, font=("Segoe UI", 16, "bold"))
         style.configure("SubHeader.TLabel", background=HEADER_BG, foreground=GREY, font=("Segoe UI", 9))
-        style.configure("Card.TLabelframe.Label", foreground=ACCENT, font=("Segoe UI", 10, "bold"))
+        style.configure("Card.TLabelframe.Label", foreground=accent, font=("Segoe UI", 10, "bold"))
 
         style.configure("TButton", background=CONTROL_BG, padding=(10, 5))
-        style.map("TButton", background=[("disabled", PANEL_BG), ("pressed", ACCENT_BG), ("active", HOVER_BG)],
-                  foreground=[("disabled", DISABLED)], bordercolor=[("focus", ACCENT)])
-        style.configure("Accent.TButton", background=ACCENT_BG, font=("Segoe UI", 10, "bold"))
-        style.map("Accent.TButton", background=[("disabled", PANEL_BG), ("pressed", HOVER_BG), ("active", "#356887")])
+        style.map("TButton", background=[("disabled", PANEL_BG), ("pressed", accent_bg), ("active", HOVER_BG)],
+                  foreground=[("disabled", DISABLED)], bordercolor=[("focus", accent)])
+        style.configure("Accent.TButton", background=accent_bg, font=("Segoe UI", 10, "bold"))
+        style.map("Accent.TButton", background=[("disabled", PANEL_BG), ("pressed", HOVER_BG), ("active", accent)])
 
         for widget_style in ("TEntry", "TCombobox", "TSpinbox"):
             style.configure(widget_style, background=CONTROL_BG, fieldbackground=INPUT_BG, insertcolor=TEXT)
             style.map(widget_style, fieldbackground=[("disabled", PANEL_BG), ("readonly", INPUT_BG)],
                       foreground=[("disabled", DISABLED)], arrowcolor=[("disabled", DISABLED)],
-                      bordercolor=[("focus", ACCENT)])
+                      bordercolor=[("focus", accent)])
 
         for widget_style in ("TCheckbutton", "TRadiobutton"):
             style.configure(widget_style, indicatorbackground=INPUT_BG)
             style.map(widget_style, background=[("active", CONTROL_BG)],
                       foreground=[("disabled", DISABLED)],
-                      indicatorbackground=[("disabled", PANEL_BG), ("selected", ACCENT_BG)])
+                      indicatorbackground=[("disabled", PANEL_BG), ("selected", accent_bg)])
 
         style.configure("TNotebook.Tab", background=CONTROL_BG, foreground=GREY, padding=(14, 7))
-        style.map("TNotebook.Tab", background=[("selected", ACCENT_BG), ("active", HOVER_BG)],
+        style.map("TNotebook.Tab", background=[("selected", accent_bg), ("active", HOVER_BG)],
                   foreground=[("selected", TEXT), ("active", TEXT)])
         style.configure("Vertical.TScrollbar", background=CONTROL_BG)
-        style.map("Vertical.TScrollbar", background=[("pressed", ACCENT_BG), ("active", HOVER_BG)])
+        style.map("Vertical.TScrollbar", background=[("pressed", accent_bg), ("active", HOVER_BG)])
 
         for widget in ("Text", "Listbox"):
             self.option_add(f"*{widget}.background", INPUT_BG)
             self.option_add(f"*{widget}.foreground", TEXT)
-            self.option_add(f"*{widget}.selectBackground", ACCENT_BG)
+            self.option_add(f"*{widget}.selectBackground", accent_bg)
             self.option_add(f"*{widget}.selectForeground", TEXT)
             self.option_add(f"*{widget}.highlightBackground", BORDER)
-            self.option_add(f"*{widget}.highlightColor", ACCENT)
+            self.option_add(f"*{widget}.highlightColor", accent)
             self.option_add(f"*{widget}.highlightThickness", 1)
             self.option_add(f"*{widget}.borderWidth", 0)
         self.option_add("*Text.insertBackground", TEXT)
@@ -344,7 +346,9 @@ class SecureVoiceApp(tk.Tk):
                                    style="Card.TLabelframe", padding=10)
         fp_frame.pack(fill="x", pady=(0, 10))
         self.fp_var = tk.StringVar(value="(not connected yet)")
-        tk.Label(fp_frame, textvariable=self.fp_var, font=("Consolas", 12, "bold"), bg=PANEL_BG, fg=ACCENT).pack(side="left")
+        self.fp_label = tk.Label(fp_frame, textvariable=self.fp_var, font=("Consolas", 12, "bold"),
+                                  bg=PANEL_BG, fg=self.accent)
+        self.fp_label.pack(side="left")
 
         hint = ("Compare this string with the other laptop's screen out loud (phone call / in person) before "
                 "trusting it — a matching fingerprint the FIRST time is fine; a fingerprint that CHANGES later "
@@ -364,13 +368,13 @@ class SecureVoiceApp(tk.Tk):
         w = max(c.winfo_width(), 760)
         h = max(c.winfo_height(), 120)
         hardened = self.mode_var.get() == MODE_HARDENED
-        steps = [("\U0001F3A4\nPCM audio\nchunk", CONTROL_BG, ACCENT)]
+        steps = [("\U0001F3A4\nPCM audio\nchunk", CONTROL_BG, self.accent)]
         steps.append(("Layer 1\nDES\n(8-byte key)", GREEN_BG if hardened else AMBER_BG,
                       GREEN if hardened else AMBER))
         steps.append(("Layer 2\nAES-256\n(outer layer)", GREEN_BG, GREEN))
         if hardened:
-            steps.append(("Layer 3\nHMAC-SHA256\n(integrity)", CONTROL_BG, ACCENT))
-        steps.append(("\U0001F4E1\nTCP\nsocket", CONTROL_BG, ACCENT))
+            steps.append(("Layer 3\nHMAC-SHA256\n(integrity)", CONTROL_BG, self.accent))
+        steps.append(("\U0001F4E1\nTCP\nsocket", CONTROL_BG, self.accent))
 
         n = len(steps)
         box_w = min(150, (w - 40) // n - 14)
@@ -1078,7 +1082,13 @@ class SecureVoiceApp(tk.Tk):
         if self.relay is not None:
             self._stop_mitm()
 
+        self.accent, self.accent_bg = ROLE_COLORS.get(self.role_var.get(), (ACCENT, ACCENT_BG))
+        self._setup_style()
         self._update_role_banner()
+        if hasattr(self, "fp_label"):
+            self.fp_label.configure(fg=self.accent)
+        if hasattr(self, "pipeline_canvas"):
+            self._draw_pipeline()
         self._build_network_fields()
         if self.role_var.get() == "MITM":
             self.notebook.select(self.mitm_tab.master.master)
