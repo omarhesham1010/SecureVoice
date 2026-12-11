@@ -10,6 +10,7 @@ ciphers (securevoice/crypto/classical.py), independent of any role.
 """
 import os
 import re
+import subprocess
 from collections import deque
 import queue
 import threading
@@ -223,6 +224,15 @@ class SecureVoiceApp(tk.Tk):
                               bg=CONTROL_BG, fg=GREY, padx=12, pady=4, bd=0)
         self.chip.pack(side="right")
 
+        update_frame = ttk.Frame(right, style="Header.TFrame")
+        update_frame.pack(side="right", padx=(0, 10))
+        self.update_status_var = tk.StringVar(value="checking for updates ...")
+        tk.Label(update_frame, textvariable=self.update_status_var, bg=HEADER_BG, fg=GREY,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self.pull_btn = ttk.Button(update_frame, text="⬇ Pull", command=self._do_git_pull, width=8)
+        self.pull_btn.pack(side="left")
+        self.after(500, self._check_for_updates)
+
         controls = ttk.Frame(self, padding=(14, 8, 14, 4))
         controls.pack(fill="x")
 
@@ -285,6 +295,71 @@ class SecureVoiceApp(tk.Tk):
         fg, bg = STATUS_COLORS.get(text, STATUS_COLORS["idle"])
         self.chip_var.set(f"checkpoint: {text}")
         self.chip.configure(fg=fg, bg=bg)
+
+    # ------------------------------------------------------------------ git updates
+    @staticmethod
+    def _repo_root() -> str:
+        # securevoice/gui/app.py -> securevoice/gui -> securevoice -> repo root
+        return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+    def _check_for_updates(self) -> None:
+        threading.Thread(target=self._check_for_updates_bg, daemon=True).start()
+        # keep checking in the background so the indicator doesn't go stale
+        # while the window is left open
+        self.after(300_000, self._check_for_updates)
+
+    def _check_for_updates_bg(self) -> None:
+        root = self._repo_root()
+        try:
+            subprocess.run(["git", "fetch", "origin"], cwd=root, capture_output=True,
+                            timeout=20, check=False)
+            result = subprocess.run(["git", "rev-list", "--count", "HEAD..origin/main"],
+                                     cwd=root, capture_output=True, text=True, timeout=10, check=False)
+            n = int((result.stdout or "0").strip() or "0")
+        except Exception:
+            self.after(0, lambda: self.update_status_var.set("update check failed (no git?)"))
+            return
+        if n > 0:
+            self.after(0, lambda: self.update_status_var.set(f"⬇ {n} new commit(s) available"))
+        else:
+            self.after(0, lambda: self.update_status_var.set("✓ up to date"))
+
+    def _do_git_pull(self) -> None:
+        self.pull_btn.state(["disabled"])
+        self.update_status_var.set("pulling ...")
+        threading.Thread(target=self._do_git_pull_bg, daemon=True).start()
+
+    def _do_git_pull_bg(self) -> None:
+        root = self._repo_root()
+        try:
+            result = subprocess.run(["git", "pull", "--rebase", "origin", "main"],
+                                     cwd=root, capture_output=True, text=True, timeout=30, check=False)
+            ok = result.returncode == 0
+            output = (result.stdout or "") + (result.stderr or "")
+        except Exception as e:
+            ok, output = False, str(e)
+        self.after(0, self._finish_git_pull, ok, output.strip())
+
+    def _finish_git_pull(self, ok: bool, output: str) -> None:
+        self.pull_btn.state(["!disabled"])
+        if ok:
+            self.update_status_var.set("✓ pulled -- restart to use new code")
+            self.log("INFO", f"git pull succeeded:\n{output}")
+            messagebox.showinfo(
+                "Pulled latest code",
+                "Pulled the latest commits from the team's repo.\n\n"
+                "Restart SecureVoice for the new code to take effect -- the "
+                "already-running program keeps using the code it loaded at startup."
+            )
+        else:
+            self.update_status_var.set("pull failed (see log)")
+            self.log("WARNING", f"git pull failed:\n{output}")
+            messagebox.showerror(
+                "Pull failed",
+                output or "git pull failed. You probably have local changes that conflict -- "
+                          "resolve them from a terminal/VS Code, same as before."
+            )
+        self._check_for_updates_bg()
 
     # ------------------------------------------------------------------ body (tabs)
     def _build_body(self):
