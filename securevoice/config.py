@@ -52,5 +52,6 @@ IDENTITY_DIR = os.path.join(ROOT_DIR, "identity")
 LOG_DIR = os.path.join(ROOT_DIR, "logs")
 CAPTURE_DIR = os.path.join(ROOT_DIR, "captures")
 RECEIVED_DIR = os.path.join(ROOT_DIR, "received")
-for _d in (IDENTITY_DIR, LOG_DIR, CAPTURE_DIR, RECEIVED_DIR):
+SENT_DIR = os.path.join(ROOT_DIR, "sent")
+for _d in (IDENTITY_DIR, LOG_DIR, CAPTURE_DIR, RECEIVED_DIR, SENT_DIR):
     os.makedirs(_d, exist_ok=True)

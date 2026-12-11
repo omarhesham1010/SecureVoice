@@ -9,6 +9,7 @@ bullets. A fourth tab is a small sandbox for the five bonus classical
 ciphers (securevoice/crypto/classical.py), independent of any role.
 """
 import os
+import re
 from collections import deque
 import queue
 import threading
@@ -20,7 +21,7 @@ from securevoice import audio_io
 from securevoice.attacks import bruteforce, passive as passive_mod
 from securevoice.config import (
     CAPTURE_DIR, CHUNK_MS, MAX_MESSAGE_SECONDS, MODE_HARDENED, MODE_INSECURE, PORT, RECEIVED_DIR,
-    WIFI_PASSWORD,
+    SENT_DIR, WIFI_PASSWORD,
 )
 from securevoice.crypto import keys as keymod
 from securevoice.crypto.classical import CLASSICAL_CIPHERS
@@ -376,13 +377,22 @@ class SecureVoiceApp(tk.Tk):
         self._live_recv_buf = deque(maxlen=MAX_MESSAGE_SECONDS * 1000 // CHUNK_MS)
         self._live_audio_lock = threading.Lock()
 
-        history_frame = self._collapsible(self.call_tab, "Received messages (play again anytime)", padding=10)
-        self.history_list = tk.Listbox(history_frame, height=4, font=("Consolas", 9))
-        self.history_list.pack(side="left", fill="x", expand=True)
-        hist_btns = ttk.Frame(history_frame)
-        hist_btns.pack(side="left", padx=(10, 0))
-        ttk.Button(hist_btns, text="▶  Play", command=self._play_selected_history).pack(fill="x", pady=(0, 4))
-        ttk.Button(hist_btns, text="Refresh", command=self._refresh_history).pack(fill="x")
+        history_frame = self._collapsible(self.call_tab, "Conversation (sent & received, play again anytime)",
+                                           padding=10)
+        chat_outer = tk.Frame(history_frame, bg=PANEL_BG)
+        chat_outer.pack(fill="both", expand=True)
+        self.chat_canvas = tk.Canvas(chat_outer, background=PANEL_BG, highlightthickness=0, height=260)
+        chat_scroll = ttk.Scrollbar(chat_outer, orient="vertical", command=self.chat_canvas.yview)
+        self.chat_canvas.configure(yscrollcommand=chat_scroll.set)
+        chat_scroll.pack(side="right", fill="y")
+        self.chat_canvas.pack(side="left", fill="both", expand=True)
+        self.chat_content = tk.Frame(self.chat_canvas, bg=PANEL_BG)
+        self._chat_window = self.chat_canvas.create_window(0, 0, window=self.chat_content, anchor="nw")
+        self.chat_content.bind(
+            "<Configure>", lambda _e: self.chat_canvas.configure(scrollregion=self.chat_canvas.bbox(self._chat_window)))
+        self.chat_canvas.bind("<Configure>", lambda e: self.chat_canvas.itemconfigure(self._chat_window, width=e.width))
+        self.chat_canvas.bind("<MouseWheel>", self._scroll_chat_from_wheel)
+        ttk.Button(history_frame, text="Refresh", command=self._refresh_history).pack(fill="x", pady=(8, 0))
         self._refresh_history()
 
         fp_frame = self._collapsible(
@@ -1371,30 +1381,98 @@ class SecureVoiceApp(tk.Tk):
             self.after(0, self._refresh_history)
         self._live_recv_buf.clear()
 
-    def _refresh_history(self) -> None:
-        self.history_list.delete(0, "end")
-        try:
-            files = sorted(os.listdir(RECEIVED_DIR), reverse=True)
-        except OSError:
-            files = []
-        for name in files:
-            if name.lower().endswith(".wav"):
-                self.history_list.insert("end", name)
+    def _scroll_chat_from_wheel(self, event):
+        delta = -1 if event.delta > 0 else 1
+        self.chat_canvas.yview_scroll(delta, "units")
 
-    def _play_selected_history(self) -> None:
-        sel = self.history_list.curselection()
-        if not sel:
-            messagebox.showinfo("No message selected", "Pick a message from the list first.")
+    @staticmethod
+    def _format_ts_from_filename(name: str) -> str:
+        m = re.search(r"(\d{8})_(\d{6})", name)
+        if not m:
+            return name
+        try:
+            dt = time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+            return time.strftime("%H:%M:%S", dt)
+        except ValueError:
+            return name
+
+    def _refresh_history(self) -> None:
+        for child in self.chat_content.winfo_children():
+            child.destroy()
+
+        entries = []  # (mtime, kind, filename, full_path)
+        for kind, folder in (("received", RECEIVED_DIR), ("sent", SENT_DIR)):
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                names = []
+            for name in names:
+                if name.lower().endswith(".wav"):
+                    path = os.path.join(folder, name)
+                    try:
+                        mtime = os.path.getmtime(path)
+                    except OSError:
+                        continue
+                    entries.append((mtime, kind, name, path))
+        entries.sort(key=lambda e: e[0])
+
+        if not entries:
+            tk.Label(self.chat_content, bg=PANEL_BG, fg=GREY, font=("Segoe UI", 9, "italic"),
+                      text="No messages yet -- record & send one, or wait to receive one.").pack(pady=24)
             return
-        name = self.history_list.get(sel[0])
-        path = os.path.join(RECEIVED_DIR, name)
+
+        for _mtime, kind, name, path in entries:
+            self._add_chat_bubble(kind, name, path)
+
+        self.after(60, lambda: self.chat_canvas.yview_moveto(1.0))
+
+    def _add_chat_bubble(self, kind: str, name: str, path: str) -> None:
+        is_sent = kind == "sent"
+        bubble_bg = "#2B7A3D" if is_sent else "#3A3F4B"   # WhatsApp-green for sent, neutral grey for received
+        bubble_fg = "#E8F5E9" if is_sent else "#E6E6E6"
+        peer_name_var = getattr(self, "peer_name_var", None)
+        who = "You" if is_sent else ((peer_name_var.get() if peer_name_var else "") or "Peer")
+        is_live = "livecall" in name
+        kind_label = "live call \U0001F4DE" if is_live else "voice message"
+
+        row = tk.Frame(self.chat_content, bg=PANEL_BG)
+        row.pack(fill="x", pady=3, padx=4)
+
+        bubble = tk.Frame(row, bg=bubble_bg, padx=10, pady=6)
+        bubble.pack(side="right" if is_sent else "left", anchor="e" if is_sent else "w")
+
+        tk.Label(bubble, text=f"{who}  ·  {self._format_ts_from_filename(name)}", bg=bubble_bg, fg=bubble_fg,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        tk.Label(bubble, text=f"\U0001F3A4  {kind_label}", bg=bubble_bg, fg=bubble_fg,
+                 font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 4))
+
+        btn_row = tk.Frame(bubble, bg=bubble_bg)
+        btn_row.pack(anchor="w")
+        tk.Button(btn_row, text="▶ Play", command=lambda p=path, n=name: self._play_history_file(p, n),
+                  bg=bubble_bg, fg=bubble_fg, activebackground=bubble_bg, activeforeground=bubble_fg,
+                  relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Button(btn_row, text="■ Stop", command=audio_io.stop_playback,
+                  bg=bubble_bg, fg=bubble_fg, activebackground=bubble_bg, activeforeground=bubble_fg,
+                  relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(8, 0))
+
+    def _play_history_file(self, path: str, name: str) -> None:
         try:
             pcm = audio_io.load_wav_pcm(path)
         except OSError as e:
             self.log("WARNING", f"could not load {name}: {e}")
             return
         self.log("INFO", f"replaying {name} ...")
-        audio_io.play_pcm(pcm)
+        if not audio_io.play_pcm(pcm):
+            self.log("WARNING", f"could not play {name}: no audio output device found "
+                                 f"(sounddevice/PortAudio not available on this machine)")
+            messagebox.showwarning(
+                "No audio output device",
+                "Couldn't find a usable audio output device, so nothing was played.\n\n"
+                "Check that:\n"
+                "  - `sounddevice` is installed (pip install sounddevice)\n"
+                "  - speakers/headphones are plugged in and set as the Windows default output device\n"
+                "  - no other app has exclusive control of the audio device"
+            )
 
     # ------------------------------------------------------------------ recording
     def _toggle_record(self):
@@ -1423,6 +1501,10 @@ class SecureVoiceApp(tk.Tk):
             pcm = audio_io.record_pcm(MAX_MESSAGE_SECONDS, stop_event=stop_record)
             if self.link is link:
                 link.send_message(pcm)
+                path = os.path.join(SENT_DIR, f"sent_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+                audio_io.save_wav(path, pcm)
+                self.log("INFO", f"sent a voice message ({len(pcm)} bytes) -> saved to {path}")
+                self.after(0, self._refresh_history)
         except Exception as e:
             self.log("WARNING", f"record/send failed: {e}")
         finally:
@@ -1431,8 +1513,14 @@ class SecureVoiceApp(tk.Tk):
     def _start_live_call(self, link, stop_record):
         self.log("INFO", f"live call: sending started to {link.peer_name} ...")
 
+        def _save_sent_live_call(pcm: bytes) -> None:
+            path = os.path.join(SENT_DIR, f"sent_livecall_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+            audio_io.save_wav(path, pcm)
+            self.log("INFO", f"sent live call audio ({len(pcm)} bytes) -> saved to {path}")
+            self.after(0, self._refresh_history)
+
         def _run():
-            thread = link.start_live_call_send(stop_record)
+            thread = link.start_live_call_send(stop_record, on_sent_audio=_save_sent_live_call)
             thread.join()
             self.after(0, self._finish_recording, link, stop_record)
 
@@ -1619,8 +1707,11 @@ class SecureVoiceApp(tk.Tk):
             if not it["decryptable"]:
                 messagebox.showinfo("Can't decrypt", it["reason"])
                 return
-            audio_io.play_pcm(it["pcm"])
-            self.log("WARNING", f"PASSIVE CAPTURE: played back a {it['dir']} item from {row['path']}")
+            if audio_io.play_pcm(it["pcm"]):
+                self.log("WARNING", f"PASSIVE CAPTURE: played back a {it['dir']} item from {row['path']}")
+            else:
+                messagebox.showwarning("No audio output device",
+                                        "Couldn't find a usable audio output device, so nothing was played.")
 
     # -- Browsable intercepted-message list + per-message substitution (ask #3)
 

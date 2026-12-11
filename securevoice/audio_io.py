@@ -65,13 +65,27 @@ def record_pcm(max_seconds: float = MAX_MESSAGE_SECONDS, stop_event=None) -> byt
     return audio.astype("<i2").tobytes()
 
 
-def play_pcm(pcm_bytes: bytes) -> None:
+def play_pcm(pcm_bytes: bytes) -> bool:
+    """Returns True if playback was actually started, False if there was
+    nothing to play or no usable output device -- the caller must check
+    this and tell the user, since a silent no-op here is indistinguishable
+    from "played but you didn't hear it" otherwise."""
     if not pcm_bytes:
-        return
+        return False
     if not have_audio_device():
-        return  # headless machine: nothing to play on, caller already logged it
+        return False
     audio = np.frombuffer(pcm_bytes, dtype="<i2")
     sd.play(audio, samplerate=SAMPLE_RATE, blocking=False)
+    return True
+
+
+def stop_playback() -> None:
+    """Stops whatever play_pcm()/play_raw_bytes_as_noise() is currently
+    playing. A no-op (not an error) if nothing is playing or there's no
+    audio device -- callers don't need to check have_audio_device() first."""
+    if not _HAVE_AUDIO:
+        return
+    sd.stop()
 
 
 def play_raw_bytes_as_noise(raw_bytes: bytes) -> None:

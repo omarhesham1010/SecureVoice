@@ -213,19 +213,27 @@ class VoiceLink:
         self._recv_thread.start()
 
     # -- live call sending (background thread) --------------------------------
-    def start_live_call_send(self, stop_event: threading.Event) -> threading.Thread:
+    def start_live_call_send(self, stop_event: threading.Event, on_sent_audio=None) -> threading.Thread:
         """Starts a live microphone capture and streams chunks to the peer
         in real time as they're captured, reusing the exact same per-chunk
         send path (`self.session.send_chunk` under `self._send_lock`) that
         `send_message` uses -- just invoked chunk-by-chunk live instead of
         all at once from a pre-recorded buffer. Runs until `stop_event` is
         set, then sends a single END marker and returns. Returns the
-        background thread so the caller (the GUI) can track/join it."""
+        background thread so the caller (the GUI) can track/join it.
+
+        `on_sent_audio`, if given, is called once at the end with the full
+        reassembled PCM bytes that were actually streamed out -- so the GUI
+        can save/show the sent side of a live call the same way it already
+        does for a discrete recorded message (the per-chunk send path above
+        never buffers the whole call, so without this the caller has no way
+        to replay a live call it sent)."""
         from securevoice.audio_io import LiveMicStreamer
 
         def _run():
             mic = LiveMicStreamer()
             total_bytes = 0
+            sent_chunks = []
             send_failed = threading.Event()
 
             def _on_chunk(pcm_bytes: bytes) -> None:
@@ -240,6 +248,8 @@ class VoiceLink:
                     send_failed.set()
                     return
                 total_bytes += len(pcm_bytes)
+                if on_sent_audio is not None:
+                    sent_chunks.append(pcm_bytes)
 
             try:
                 mic.start(_on_chunk)
@@ -256,6 +266,8 @@ class VoiceLink:
                 except OSError as exc:
                     self.on_event("WARNING", f"live END failed: {exc}")
                 self.on_event("INFO", f"live call send ended ({total_bytes} bytes of audio) to {self.peer_name}")
+            if on_sent_audio is not None and sent_chunks:
+                on_sent_audio(b"".join(sent_chunks))
 
         t = threading.Thread(target=_run, daemon=True)
         t.start()
