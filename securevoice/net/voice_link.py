@@ -135,7 +135,7 @@ class VoiceLink:
             self.session.send_end(self._sock, total_bytes=total_bytes)
 
     # -- receiving (background thread) ---------------------------------------
-    def start_receiving(self, on_message_pcm, on_live_chunk=None, *, on_closed=None, on_end=None) -> None:
+    def start_receiving(self, on_message_pcm, on_live_chunk=None, *, on_closed=None, on_end=None, on_raw_chunk=None) -> None:
         """on_message_pcm(pcm_bytes) is called once per complete message
         (i.e. once an END marker is seen), with all accepted chunks
         concatenated in order -- but only if the message fit under the
@@ -145,7 +145,13 @@ class VoiceLink:
         anyway). If `on_live_chunk` is given, it is also called immediately
         with every chunk's raw PCM as soon as it is received (used by
         live-call mode for near-instant playback) -- both callbacks can
-        coexist safely, each in addition to the other. `on_end(total_bytes)`
+        coexist safely, each in addition to the other. `on_raw_chunk`
+        (optional), if given, is called with the chunk's raw CIPHERTEXT
+        bytes (chunk.ct, straight off the wire, before decrypt_chunk() ever
+        touches it) -- this is what lets a MITM demo play/compare "before
+        decrypt" (noise) against "after decrypt" (plaintext) for the same
+        chunk, instead of only ever having access to the decrypted side.
+        `on_end(total_bytes)`
         (optional) fires on EVERY END marker regardless of the overflow cap
         -- unlike on_message_pcm it never buffers anything, so it is the
         right hook for something that must always know a message/call
@@ -182,6 +188,8 @@ class VoiceLink:
                 if seq == "ERROR":
                     self.on_event("WARNING", f"protocol error: {pcm}")
                     continue
+                if on_raw_chunk is not None and self.session.last_recv_ct is not None:
+                    on_raw_chunk(self.session.last_recv_ct)
                 if on_live_chunk is not None:
                     on_live_chunk(pcm)
                 if on_message_pcm is not None and not overflow:

@@ -47,7 +47,11 @@ def get_local_subnet_hosts(include_self: bool = True) -> list[str]:
         if include_self and local_ip not in hosts:
             hosts.append(local_ip)
         return hosts
-    except OSError:
+    except (OSError, ValueError):
+        # OSError: no route/interface at all. ValueError: ipaddress.ip_network
+        # rejects local_ip (e.g. an IPv6 address on a dual-stack machine where
+        # the UDP probe happened to pick a v6 route) -- both are "can't
+        # determine a /24 to scan", same fallback either way.
         return ["127.0.0.1"]
 
 

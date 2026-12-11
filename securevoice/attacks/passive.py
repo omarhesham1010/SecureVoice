@@ -191,19 +191,26 @@ def decrypt_captured_message(capture_path: str, direction: str,
 
     # Peel off the outer AES layer (we have the key) to get at the DES-layer
     # ciphertext underneath, then brute-force the DES key off its first block.
-    des_layer_first = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(chunk_cts[0]), AES.block_size)
-    first_des_block = des_layer_first[:DES.block_size]
-    pin_result = brute_force_weak_pin(first_des_block, pin_known_plaintext_prefix)
-    if not pin_result.found:
-        return None
-    des_key = derive_weak_des_key(pin_result.pin)
+    # Same (ValueError, KeyError) guard list_capture_items already uses below:
+    # a corrupted/incomplete capture, a stale key from a previous handshake,
+    # or a PIN brute-force false-positive can all make unpad() raise here,
+    # and this function must decline (None) rather than crash its caller.
+    try:
+        des_layer_first = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(chunk_cts[0]), AES.block_size)
+        first_des_block = des_layer_first[:DES.block_size]
+        pin_result = brute_force_weak_pin(first_des_block, pin_known_plaintext_prefix)
+        if not pin_result.found:
+            return None
+        des_key = derive_weak_des_key(pin_result.pin)
 
-    pcm_chunks = []
-    for ct in chunk_cts:
-        des_layer = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
-        pcm = unpad(DES.new(des_key, DES.MODE_ECB).decrypt(des_layer), DES.block_size)
-        pcm_chunks.append(pcm)
-    full = b"".join(pcm_chunks)
+        pcm_chunks = []
+        for ct in chunk_cts:
+            des_layer = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
+            pcm = unpad(DES.new(des_key, DES.MODE_ECB).decrypt(des_layer), DES.block_size)
+            pcm_chunks.append(pcm)
+        full = b"".join(pcm_chunks)
+    except (ValueError, KeyError):
+        return None
 
     # Chunks are zero-padded to a fixed size before encryption (audio_io.chunk_pcm);
     # trim back to the exact original length the sender reported in END, same as

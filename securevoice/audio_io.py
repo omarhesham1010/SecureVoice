@@ -74,6 +74,26 @@ def play_pcm(pcm_bytes: bytes) -> None:
     sd.play(audio, samplerate=SAMPLE_RATE, blocking=False)
 
 
+def play_raw_bytes_as_noise(raw_bytes: bytes) -> None:
+    """Plays arbitrary bytes (ciphertext, not real PCM) as 16-bit audio, for
+    the 'before decrypt' side of a MITM demo -- the point is exactly that it
+    sounds like unintelligible static, proving the wire bytes aren't usable
+    audio, in contrast with play_pcm() on the same chunk's decrypted output.
+    Unlike real PCM, ciphertext length isn't guaranteed even (block-cipher
+    padding can land on an odd byte count), so this trims one trailing byte
+    rather than letting np.frombuffer raise on an odd-length buffer."""
+    if not raw_bytes:
+        return
+    if not have_audio_device():
+        return
+    if len(raw_bytes) % 2:
+        raw_bytes = raw_bytes[:-1]
+    if not raw_bytes:
+        return
+    audio = np.frombuffer(raw_bytes, dtype="<i2")
+    sd.play(audio, samplerate=SAMPLE_RATE, blocking=False)
+
+
 def _synthetic_tone_pcm(seconds: float) -> bytes:
     """Used only when there is no microphone (e.g. a lab VM): a short tone
     so the rest of the pipeline (chunking/encryption/network) still has
@@ -110,8 +130,16 @@ def save_wav(path: str, pcm_bytes: bytes) -> None:
 
 
 def load_wav_pcm(path: str) -> bytes:
-    with wave.open(path, "rb") as w:
-        return w.readframes(w.getnframes())
+    """Raises OSError on anything wrong with the file (missing, not a WAV,
+    truncated/corrupt) -- callers (e.g. relay_active.py's substitute-file
+    loader) already catch OSError, but wave.Error/EOFError are NOT OSError
+    subclasses, so a corrupt file would otherwise escape that catch and
+    crash the caller. Normalized to OSError here instead."""
+    try:
+        with wave.open(path, "rb") as w:
+            return w.readframes(w.getnframes())
+    except (wave.Error, EOFError) as e:
+        raise OSError(f"not a readable WAV file: {path} ({e})") from e
 
 
 # -- Live call streaming -----------------------------------------------------

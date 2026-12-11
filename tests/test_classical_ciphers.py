@@ -46,6 +46,12 @@ class TestMonoalphabetic(unittest.TestCase):
         expected = self.KEY[c.ALPHABET.index("E")]
         self.assertEqual(most_common_cipher_letter, expected)
 
+    def test_decrypt_rejects_non_permutation_key(self):
+        # decrypt must validate the key too (not just encrypt) -- a
+        # malformed/short key must raise, not silently mistranslate.
+        with self.assertRaises(ValueError):
+            c.monoalphabetic_decrypt("TEST", "ABCDEF")
+
 
 class TestPlayfair(unittest.TestCase):
     KEY = "PLAYFAIR EXAMPLE"
@@ -73,6 +79,11 @@ class TestPlayfair(unittest.TestCase):
         recovered = c.playfair_decrypt(ct, self.KEY)
         self.assertTrue(recovered.startswith("BALXLOONX") or recovered.startswith("BALXLOON"))
 
+    def test_empty_input_does_not_crash(self):
+        # Only punctuation/digits -> _clean() strips everything -> empty
+        # pairs list; must return "" cleanly, not IndexError on pairs[-1].
+        self.assertEqual(c.playfair_encrypt("123!!!", self.KEY), "")
+
 
 class TestRowTransposition(unittest.TestCase):
     def test_roundtrip_exact_multiple(self):
@@ -89,6 +100,12 @@ class TestRowTransposition(unittest.TestCase):
     def test_rejects_malformed_key(self):
         with self.assertRaises(ValueError):
             c.row_transposition_encrypt("TEST", "1133")  # not a permutation
+
+    def test_decrypt_rejects_ciphertext_not_a_multiple_of_key_length(self):
+        # Hand-typed/truncated ciphertext whose length isn't a multiple of
+        # the key must raise, not silently truncate and return wrong text.
+        with self.assertRaises(ValueError):
+            c.row_transposition_decrypt("ATTACKATDAW", "4312")  # 11 chars, not a multiple of 4
 
 
 class TestAutokey(unittest.TestCase):
@@ -113,6 +130,16 @@ class TestAutokey(unittest.TestCase):
         key2 = c.ALPHABET.index(pt[0])   # keystream[2] == plaintext[0] == 'H'
         expected_c2 = c.ALPHABET[(p2 + key2) % 26]
         self.assertEqual(ct[2], expected_c2)
+
+    def test_empty_keyword_rejected_by_both_directions(self):
+        # Previously encrypt("", ...) silently "succeeded" (used the
+        # plaintext as its own key from position 0) while decrypt crashed
+        # with IndexError on the first letter -- both must now raise the
+        # same clear ValueError instead.
+        with self.assertRaises(ValueError):
+            c.autokey_encrypt("ATTACKATDAWN", "")
+        with self.assertRaises(ValueError):
+            c.autokey_decrypt("ATTACKATDAWN", "")
 
 
 if __name__ == "__main__":

@@ -106,8 +106,20 @@ class EncryptedChunk:
     mac: bytes | None = None      # None in insecure mode (no integrity layer)
 
 
-def encrypt_chunk(keys: SessionKeys, seq: int, plaintext: bytes, mode: str) -> EncryptedChunk:
-    """plaintext -> DES -> AES -> (HMAC, hardened mode only)."""
+def encrypt_chunk(keys: SessionKeys, seq: int, plaintext: bytes, mode: str, direction: str = "") -> EncryptedChunk:
+    """plaintext -> DES -> AES -> (HMAC, hardened mode only).
+
+    `direction` ("initiator"/"responder", same convention as
+    peer_session.py's `_end_mac`) is folded into the MAC alongside the
+    other fields -- without it, a chunk this side sent and a chunk this
+    side received under the SAME session keys would have identical MACs
+    for the same (seq, iv_des, iv_aes, ct), so a malicious peer (or an
+    active relay) could echo a chunk straight back to its sender: the MAC
+    still validates and the sequence number still looks "new" from the
+    receiving side's own counter, so the sender could be fooled into
+    accepting its own audio as if it came from the real peer (a reflection
+    attack). Binding the direction a chunk was sent IN to the MAC closes
+    this the same way `_end_mac` already does for END messages."""
     iv_des = os.urandom(DES.block_size) if mode == MODE_HARDENED else None
     iv_aes = os.urandom(AES.block_size) if mode == MODE_HARDENED else None
 
@@ -116,17 +128,20 @@ def encrypt_chunk(keys: SessionKeys, seq: int, plaintext: bytes, mode: str) -> E
 
     mac = None
     if mode == MODE_HARDENED:                                          # Layer 3: HMAC (encrypt-then-MAC)
-        mac = _compute_mac(keys.hmac_key, seq, iv_des, iv_aes, layer2)
+        mac = _compute_mac(keys.hmac_key, seq, iv_des, iv_aes, layer2, direction)
 
     return EncryptedChunk(seq=seq, ct=layer2, iv_des=iv_des, iv_aes=iv_aes, mac=mac)
 
 
-def decrypt_chunk(keys: SessionKeys, chunk: EncryptedChunk, mode: str, last_seq: int) -> bytes:
+def decrypt_chunk(keys: SessionKeys, chunk: EncryptedChunk, mode: str, last_seq: int, direction: str = "") -> bytes:
     """Reverses encrypt_chunk. Raises IntegrityError / ReplayError in
     hardened mode when a check fails; insecure mode performs no checks at
-    all (that absence is itself the point being demonstrated)."""
+    all (that absence is itself the point being demonstrated). `direction`
+    must be the direction the chunk was SENT in (i.e. the sender's role),
+    same value the sender passed to encrypt_chunk -- see encrypt_chunk's
+    docstring for why this matters (reflection-attack prevention)."""
     if mode == MODE_HARDENED:
-        expected = _compute_mac(keys.hmac_key, chunk.seq, chunk.iv_des, chunk.iv_aes, chunk.ct)
+        expected = _compute_mac(keys.hmac_key, chunk.seq, chunk.iv_des, chunk.iv_aes, chunk.ct, direction)
         if not hmac.compare_digest(expected, chunk.mac):
             raise IntegrityError(f"HMAC mismatch on seq={chunk.seq}: chunk was modified in transit")
         if chunk.seq <= last_seq:
@@ -137,8 +152,9 @@ def decrypt_chunk(keys: SessionKeys, chunk: EncryptedChunk, mode: str, last_seq:
     return plaintext
 
 
-def _compute_mac(hmac_key: bytes, seq: int, iv_des: bytes | None, iv_aes: bytes | None, ct: bytes) -> bytes:
-    msg = seq.to_bytes(8, "big") + (iv_des or b"") + (iv_aes or b"") + ct
+def _compute_mac(hmac_key: bytes, seq: int, iv_des: bytes | None, iv_aes: bytes | None, ct: bytes,
+                  direction: str = "") -> bytes:
+    msg = direction.encode("ascii") + b":" + seq.to_bytes(8, "big") + (iv_des or b"") + (iv_aes or b"") + ct
     return hmac.new(hmac_key, msg, hashlib.sha256).digest()
 
 
@@ -148,11 +164,14 @@ def _compute_mac(hmac_key: bytes, seq: int, iv_des: bytes | None, iv_aes: bytes 
 
 def rsa_wrap(bundle_bytes: bytes, recipient_pub_pem: str) -> bytes:
     pub = RSA.import_key(recipient_pub_pem)
-    return PKCS1_OAEP.new(pub).encrypt(bundle_bytes)
+    # hashAlgo=SHA256 (PyCryptodome defaults OAEP to SHA-1 otherwise) --
+    # not a practical break at 2048-bit RSA either way, just keeping the
+    # "SHA-256 only" story in the paper/slides literally true everywhere.
+    return PKCS1_OAEP.new(pub, hashAlgo=SHA256).encrypt(bundle_bytes)
 
 
 def rsa_unwrap(wrapped: bytes, own_priv_key) -> bytes:
-    return PKCS1_OAEP.new(own_priv_key).decrypt(wrapped)
+    return PKCS1_OAEP.new(own_priv_key, hashAlgo=SHA256).decrypt(wrapped)
 
 
 def rsa_sign(data: bytes, own_priv_key) -> bytes:

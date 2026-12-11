@@ -43,6 +43,7 @@ class ActiveKeySubRelay:
         self.substitute_once = False               # if True, substitute_path is consumed after ONE message then cleared
         self.last_pcm: bytes | None = None         # most recently decrypted plaintext, for the "listen live" button
         self.last_label: str | None = None         # which direction it came from ("A->B" / "B->A")
+        self.last_ct: bytes | None = None          # raw ciphertext of that same message, for "before decrypt" playback
 
         # Browsable intercepted-message list ("ask #3"): every message this
         # relay has fully decrypted this run, always playable on demand --
@@ -71,6 +72,34 @@ class ActiveKeySubRelay:
         # per direction so a message/call started before the user ticked
         # the substitution checkbox is finished the way it started.
         self._live_forwarded = {"A->B": False, "B->A": False}
+        # Bug fix (live audio sometimes never reached the other side after
+        # pressing a substitution-choice button mid-demo): substitute_path
+        # could change *between* two chunks of the SAME in-flight message
+        # (the GUI buttons/checkbox write it from the Tk main thread while
+        # chunks of an ongoing call are being relayed on a receiver thread),
+        # so some of a message's chunks were live-forwarded and others were
+        # silently skipped, and _forward() then saw _live_forwarded[label]
+        # already True and returned without ever sending the substitute or
+        # the missed chunks -- the result the receiver actually experienced
+        # was dead air for part or all of that message. Now the substitute-
+        # or-not decision is LATCHED once, from the first chunk of each
+        # message, and reused for every later chunk/end of that same
+        # message, guarded by a lock since the decision is read on the
+        # relay's receiver thread but written from the GUI thread.
+        self._sub_lock = threading.Lock()
+        self._msg_in_progress = {"A->B": False, "B->A": False}
+        self._msg_substituting = {"A->B": False, "B->A": False}
+
+        # Raw ciphertext accumulation, mirrored alongside the plaintext pcm
+        # buffering VoiceLink itself does -- so each finished intercepted
+        # item carries BOTH its decrypted pcm (for the existing "after
+        # decrypt" playback) and the matching raw ct bytes (for a new
+        # "before decrypt" playback), letting the demo audibly contrast
+        # "unreadable on the wire" against "fully recovered by this MITM".
+        self._ct_buf = {"A->B": [], "B->A": []}
+
+    def _collect_raw_chunk(self, ct_chunk: bytes, label: str) -> None:
+        self._ct_buf[label].append(ct_chunk)
 
     def _tag(self, who):
         def _ev(level, msg):
@@ -91,11 +120,13 @@ class ActiveKeySubRelay:
             lambda pcm: self._forward(pcm, self.link_to_b, "A->B"),
             on_live_chunk=lambda chunk: self._forward_live_chunk(chunk, self.link_to_b, "A->B"),
             on_end=lambda total: self._forward_end(total, self.link_to_b, "A->B"),
+            on_raw_chunk=lambda ct: self._collect_raw_chunk(ct, "A->B"),
         )
         self.link_to_b.start_receiving(
             lambda pcm: self._forward(pcm, self.link_to_a, "B->A"),
             on_live_chunk=lambda chunk: self._forward_live_chunk(chunk, self.link_to_a, "B->A"),
             on_end=lambda total: self._forward_end(total, self.link_to_a, "B->A"),
+            on_raw_chunk=lambda ct: self._collect_raw_chunk(ct, "B->A"),
         )
 
     def _forward_live_chunk(self, pcm_chunk: bytes, outgoing_link: VoiceLink, label: str) -> None:
@@ -103,7 +134,11 @@ class ActiveKeySubRelay:
         what makes a live call through the active relay actually real-time.
         Skipped only while a .wav substitution is armed (see __init__), so
         that feature keeps working exactly as before."""
-        if self.substitute_path:
+        if not self._msg_in_progress[label]:
+            with self._sub_lock:
+                self._msg_substituting[label] = bool(self.substitute_path)
+            self._msg_in_progress[label] = True
+        if self._msg_substituting[label]:
             return
         self._live_forwarded[label] = True
         try:
@@ -128,11 +163,15 @@ class ActiveKeySubRelay:
         save_wav(path, pcm)
         self.on_event("WARNING", f"ACTIVE ATTACK: fully decrypted a {label} message "
                                   f"({len(pcm)} bytes of raw audio) -> saved to {path}")
+        ct = b"".join(self._ct_buf[label])
+        self._ct_buf[label] = []
         self.last_pcm = pcm
         self.last_label = label
+        self.last_ct = ct
         self._item_seq += 1
-        self.intercepted_items.append({"id": self._item_seq, "label": label, "t": time.time(), "pcm": pcm})
+        self.intercepted_items.append({"id": self._item_seq, "label": label, "t": time.time(), "pcm": pcm, "ct": ct})
 
+        self._msg_in_progress[label] = False
         if self._live_forwarded[label]:
             # Already relayed live, chunk-by-chunk; on_end (always fires,
             # even past the MAX_MESSAGE_SECONDS buffering cap this
@@ -141,7 +180,7 @@ class ActiveKeySubRelay:
             return
 
         out_pcm = pcm
-        if self.substitute_path:
+        if self._msg_substituting[label]:
             try:
                 from securevoice.audio_io import load_wav_pcm
                 out_pcm = load_wav_pcm(self.substitute_path)
@@ -150,9 +189,10 @@ class ActiveKeySubRelay:
             except OSError as e:
                 self.on_event("WARNING", f"could not load substitute file {self.substitute_path}: {e}, "
                                           f"forwarding the real message instead")
-            if self.substitute_once:
-                self.substitute_path = None
-                self.substitute_once = False
+            with self._sub_lock:
+                if self.substitute_once:
+                    self.substitute_path = None
+                    self.substitute_once = False
 
         outgoing_link.send_message(out_pcm)
 
@@ -165,8 +205,10 @@ class ActiveKeySubRelay:
         Only acts when `_forward_live_chunk` actually sent at least one
         chunk for this message; otherwise `_forward` (if it ran) already
         sent the whole message+END itself via send_message."""
+        self._ct_buf[label] = []
         if self._live_forwarded[label]:
             self._live_forwarded[label] = False
+            self._msg_in_progress[label] = False
             try:
                 outgoing_link.send_end(total_bytes=total_bytes if isinstance(total_bytes, int) else None)
             except OSError as e:
@@ -188,8 +230,8 @@ class ActiveKeySubRelay:
         return True
 
     def list_items(self) -> list[dict]:
-        """Metadata only (no pcm) for the GUI's intercepted-message Listbox."""
-        return [{k: v for k, v in it.items() if k != "pcm"} for it in self.intercepted_items]
+        """Metadata only (no pcm/ct payload bytes) for the GUI's intercepted-message Listbox."""
+        return [{k: v for k, v in it.items() if k not in ("pcm", "ct")} for it in self.intercepted_items]
 
     def get_item_pcm(self, item_id: int) -> bytes | None:
         for it in self.intercepted_items:
@@ -204,6 +246,36 @@ class ActiveKeySubRelay:
         from securevoice.audio_io import play_pcm
         play_pcm(pcm)
         self.on_event("WARNING", f"ACTIVE ATTACK: operator played back original intercepted item #{item_id}")
+        return True
+
+    def get_item_ct(self, item_id: int) -> bytes | None:
+        for it in self.intercepted_items:
+            if it["id"] == item_id:
+                return it.get("ct")
+        return None
+
+    def play_item_before_decrypt(self, item_id: int) -> bool:
+        """Plays the RAW ciphertext bytes of an intercepted item -- the
+        'before decrypt' half of the demo, proving the wire traffic is
+        unintelligible noise right up until this relay's own decrypt_chunk()
+        call turns it into the real audio play_item() plays. Same item,
+        both sides audible, operator's choice of which to hear."""
+        ct = self.get_item_ct(item_id)
+        if not ct:
+            return False
+        from securevoice.audio_io import play_raw_bytes_as_noise
+        play_raw_bytes_as_noise(ct)
+        self.on_event("WARNING", f"ACTIVE ATTACK: operator played back the RAW CIPHERTEXT of "
+                                  f"intercepted item #{item_id} (before decrypt -- should sound like noise)")
+        return True
+
+    def play_last_before_decrypt(self) -> bool:
+        if not self.last_ct:
+            return False
+        from securevoice.audio_io import play_raw_bytes_as_noise
+        play_raw_bytes_as_noise(self.last_ct)
+        self.on_event("WARNING", f"ACTIVE ATTACK: operator played back the RAW CIPHERTEXT of the last "
+                                  f"intercepted {self.last_label} message (before decrypt -- should sound like noise)")
         return True
 
     def close(self) -> None:

@@ -64,6 +64,8 @@ def monoalphabetic_encrypt(plaintext: str, key_alphabet: str) -> str:
 
 def monoalphabetic_decrypt(ciphertext: str, key_alphabet: str) -> str:
     key_alphabet = _clean(key_alphabet)
+    if sorted(key_alphabet) != list(ALPHABET):
+        raise ValueError("key must be a permutation of all 26 letters A-Z")
     table = str.maketrans(key_alphabet, ALPHABET)
     return _clean(ciphertext).translate(table)
 
@@ -106,7 +108,7 @@ def _playfair_pairs(plaintext: str) -> list[str]:
         else:
             pairs.append(a + b)
             i += 2
-    if len(pairs[-1]) == 1:            # odd total length: pad the last letter
+    if pairs and len(pairs[-1]) == 1:  # odd total length: pad the last letter
         pairs[-1] += "X"
     return pairs
 
@@ -175,6 +177,9 @@ def row_transposition_decrypt(ciphertext: str, key: str) -> str:
     digits = _column_order(key)
     ncols = len(digits)
     text = _clean(ciphertext)
+    if ncols == 0 or len(text) % ncols != 0:
+        raise ValueError(f"ciphertext length ({len(text)}) is not a multiple of the key length "
+                          f"({ncols}) -- it was not encrypted with this key, or is truncated/corrupted")
     nrows = len(text) // ncols
     columns = [text[i * nrows:(i + 1) * nrows] for i in range(ncols)]
     grid = [""] * ncols
@@ -192,6 +197,8 @@ def row_transposition_decrypt(ciphertext: str, key: str) -> str:
 def autokey_encrypt(plaintext: str, keyword: str) -> str:
     text = _clean(plaintext)
     keyword = _clean(keyword)
+    if not keyword:
+        raise ValueError("Autokey keyword must contain at least one letter A-Z")
     keystream = (keyword + text)[: len(text)]
     return "".join(
         ALPHABET[(ALPHABET.index(p) + ALPHABET.index(k)) % 26]
@@ -202,6 +209,8 @@ def autokey_encrypt(plaintext: str, keyword: str) -> str:
 def autokey_decrypt(ciphertext: str, keyword: str) -> str:
     text = _clean(ciphertext)
     keyword = _clean(keyword)
+    if not keyword:
+        raise ValueError("Autokey keyword must contain at least one letter A-Z")
     plain = []
     keystream = list(keyword)
     for i, c in enumerate(text):

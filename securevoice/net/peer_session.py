@@ -69,6 +69,12 @@ class PeerSession:
     send_seq: int = field(default=0, init=False)
     last_recv_seq: int = field(default=-1, init=False)
     _initiator: bool = field(default=False, init=False)
+    # Raw ciphertext bytes of the chunk recv_chunk() just returned (set even
+    # on a HARDENED-mode chunk, before decrypt_chunk() ever runs on it) --
+    # lets a caller that wants to demonstrate "this is unreadable before
+    # decryption" play/inspect the actual wire bytes, not just know a chunk
+    # arrived. None after an END/ERROR message, since those carry no ct.
+    last_recv_ct: Optional[bytes] = field(default=None, init=False)
 
     # -- handshake ------------------------------------------------------
     def _exchange_hello(self, sock: socket.socket) -> None:
@@ -131,7 +137,7 @@ class PeerSession:
     def send_chunk(self, sock: socket.socket, pcm_bytes: bytes) -> int:
         seq = self.send_seq
         self.send_seq += 1
-        enc = encrypt_chunk(self.keys, seq, pcm_bytes, self.mode)
+        enc = encrypt_chunk(self.keys, seq, pcm_bytes, self.mode, direction=self._direction(sending=True))
         send_msg(sock, {
             "type": "CHUNK", "seq": enc.seq, "ct": b64e(enc.ct),
             "iv_des": b64e(enc.iv_des) if enc.iv_des else None,
@@ -147,6 +153,7 @@ class PeerSession:
         receiver can trim the zero-padding that was added to the last
         chunk before it was encrypted (see audio_io.chunk_pcm)."""
         msg = recv_msg(sock)
+        self.last_recv_ct = None
         if msg["type"] == "END":
             if self.mode == MODE_HARDENED:
                 seq, total, mac = msg.get("seq"), msg.get("len"), msg.get("mac")
@@ -174,7 +181,12 @@ class PeerSession:
                 len(chunk.mac or b"") != 32 or len(chunk.iv_des or b"") != 8
                 or len(chunk.iv_aes or b"") != 16):
             raise IntegrityError("invalid audio authentication fields")
-        pcm = decrypt_chunk(self.keys, chunk, self.mode, self.last_recv_seq)
+        # Captured BEFORE decrypt_chunk() runs (and before it can raise), so
+        # a caller that wants to show "this is what was actually on the wire,
+        # still unreadable" always gets it, even for a chunk that turns out
+        # to fail its MAC check.
+        self.last_recv_ct = chunk.ct
+        pcm = decrypt_chunk(self.keys, chunk, self.mode, self.last_recv_seq, direction=self._direction(sending=False))
         if not 0 < len(pcm) <= CHUNK_BYTES or len(pcm) % 2:
             raise ProtocolError("invalid PCM size")
         self.last_recv_seq = chunk.seq
@@ -188,7 +200,15 @@ class PeerSession:
             msg.update(seq=seq, mac=self._end_mac(seq, total_bytes, sending=True))
         send_msg(sock, msg)
 
+    def _direction(self, *, sending: bool) -> str:
+        """Which role (initiator/responder) a message was SENT in -- used to
+        bind both CHUNK MACs (layered.py's encrypt_chunk/decrypt_chunk) and
+        END MACs (_end_mac below) to a direction, so a chunk/END this side
+        sent can never be echoed back and accepted as if it came from the
+        peer (reflection attack) -- see encrypt_chunk's docstring."""
+        return "initiator" if self._initiator == sending else "responder"
+
     def _end_mac(self, seq: int, total_bytes: int | None, *, sending: bool) -> str:
-        direction = "initiator" if self._initiator == sending else "responder"
+        direction = self._direction(sending=sending)
         payload = f"{direction}:{seq}:{total_bytes}".encode("ascii")
         return hmac.new(self.keys.hmac_key, b"SecureVoice END\x00" + payload, "sha256").hexdigest()

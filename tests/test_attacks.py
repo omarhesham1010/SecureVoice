@@ -326,6 +326,28 @@ class TestDecryptCapturedMessage(unittest.TestCase):
             if os.path.exists(capture_path):
                 os.remove(capture_path)
 
+    def test_declines_on_corrupted_chunk_instead_of_crashing(self):
+        """A capture with an exposed key but garbage ciphertext (truncated
+        write, stale capture file, etc.) must make this function decline
+        (None), same as the hardened-mode case, not raise an uncaught
+        ValueError out of unpad() into the caller."""
+        import base64
+        import json
+        import tempfile
+
+        key_b64 = base64.b64encode(os.urandom(32)).decode()
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "KEYX", "mode": "insecure", "dir": "a2b", "t": 0,
+                                     "aes_key": key_b64}) + "\n")
+                f.write(json.dumps({"type": "CHUNK", "dir": "a2b",
+                                     "ct": base64.b64encode(os.urandom(16)).decode()}) + "\n")
+            recovered = decrypt_captured_message(path, direction="a2b")
+            self.assertIsNone(recovered)
+        finally:
+            os.remove(path)
+
 
 class TestListenLive(unittest.TestCase):
     """New feature: TransparentRelay.listen_live decrypts+plays each chunk

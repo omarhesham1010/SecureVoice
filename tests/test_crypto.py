@@ -92,6 +92,25 @@ class TestLayeredPipeline(unittest.TestCase):
         with self.assertRaises(ReplayError):
             decrypt_chunk(self.keys, enc, MODE_HARDENED, last_seq=5)   # replayed: must be rejected
 
+    def test_hardened_detects_reflection(self):
+        """Both peers of one call share the SAME SessionKeys (that is how
+        the hybrid key exchange works), so without a direction label a
+        malicious peer/relay could echo a chunk straight back to its own
+        sender and have it pass the MAC + "new sequence number" checks
+        (a reflection attack). encrypt_chunk/decrypt_chunk's `direction`
+        parameter must make that fail."""
+        enc = encrypt_chunk(self.keys, seq=5, plaintext=self.plaintext, mode=MODE_HARDENED,
+                             direction="initiator")
+        # The legitimate receiver decrypts it as a message sent BY the
+        # initiator -- must succeed.
+        pt = decrypt_chunk(self.keys, enc, MODE_HARDENED, last_seq=4, direction="initiator")
+        self.assertEqual(pt, self.plaintext)
+        # Echoing the exact same wire bytes back to the original sender,
+        # who would decrypt it expecting a message sent BY the responder
+        # (its peer) -- must be rejected, not silently accepted as "new".
+        with self.assertRaises(IntegrityError):
+            decrypt_chunk(self.keys, enc, MODE_HARDENED, last_seq=4, direction="responder")
+
 
 class TestWeakKdf(unittest.TestCase):
     def test_same_pin_same_key(self):

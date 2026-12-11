@@ -20,6 +20,7 @@ from securevoice import audio_io
 from securevoice.attacks import bruteforce, passive as passive_mod
 from securevoice.config import (
     CAPTURE_DIR, CHUNK_MS, MAX_MESSAGE_SECONDS, MODE_HARDENED, MODE_INSECURE, PORT, RECEIVED_DIR,
+    WIFI_PASSWORD,
 )
 from securevoice.crypto import keys as keymod
 from securevoice.crypto.classical import CLASSICAL_CIPHERS
@@ -47,6 +48,17 @@ AMBER = "#F4CA87"
 AMBER_BG = "#3B2D21"
 RED = "#FFADB7"
 RED_BG = "#422630"
+
+ROLE_COLORS = {
+    # Each role gets its own fg/bg pair so the operator can tell, at a
+    # glance and from across the room, which of the three laptops/windows
+    # this is -- Sender=blue, Receiver=green, MITM=red (the "this one is
+    # the attacker" color), reusing the same palette as STATUS_COLORS so
+    # it stays visually consistent with the rest of the dark theme.
+    "Sender": (ACCENT, ACCENT_BG),
+    "Receiver": (GREEN, GREEN_BG),
+    "MITM": (RED, RED_BG),
+}
 
 STATUS_COLORS = {
     "idle": (GREY, CONTROL_BG),
@@ -189,8 +201,25 @@ class SecureVoiceApp(tk.Tk):
         ttk.Label(controls, textvariable=self.mode_hint_var, foreground=GREY).grid(row=1, column=4, sticky="w")
         self._update_mode_hint()
 
+        self.role_banner_var = tk.StringVar()
+        self.role_banner = tk.Label(self, textvariable=self.role_banner_var,
+                                     font=("Segoe UI", 11, "bold"), pady=5)
+        self.role_banner.pack(fill="x")
+        self._update_role_banner()
+
         self.net_fields_container = ttk.Frame(self, padding=(14, 0, 14, 4))
         self.net_fields_container.pack(fill="x")
+
+    def _update_role_banner(self):
+        role = self.role_var.get()
+        fg, bg = ROLE_COLORS.get(role, (TEXT, HEADER_BG))
+        label = {
+            "Sender": "\U0001F7E6  THIS WINDOW IS THE SENDER",
+            "Receiver": "\U0001F7E9  THIS WINDOW IS THE RECEIVER",
+            "MITM": "\U0001F7E5  THIS WINDOW IS THE MAN-IN-THE-MIDDLE (ATTACKER)",
+        }.get(role, role)
+        self.role_banner_var.set(label)
+        self.role_banner.configure(fg=fg, bg=bg)
 
     def _update_mode_hint(self):
         if self.mode_var.get() == MODE_HARDENED:
@@ -422,6 +451,36 @@ class SecureVoiceApp(tk.Tk):
         tk.Label(step0, textvariable=self.wifi_status_var, font=("Consolas", 9),
                  bg=PANEL_BG, fg=GREY).grid(row=1, column=1, columnspan=3, sticky="w")
 
+        # Live-discussion case: the committee makes up an actual WORD on the
+        # spot, not a digit string -- the numeric search above can never
+        # find that. The network "owner" laptop types it here (masked, so it
+        # never shows on screen) right before the attacker side runs the
+        # dictionary+rules attack against it (attacks/dictionary_bruteforce.py).
+        ttk.Label(step0, text="Target password set by the \"owner\" (masked):").grid(
+            row=4, column=0, sticky="w", pady=(8, 2))
+        self.wifi_dict_target_var = tk.StringVar(value=WIFI_PASSWORD)
+        ttk.Entry(step0, textvariable=self.wifi_dict_target_var, show="*", width=24).grid(
+            row=4, column=1, sticky="w", pady=(8, 2))
+        self.wifi_dict_btn = ttk.Button(step0, text="\U0001F5A5  Run dictionary attack (word password)",
+                                         command=self._run_dictionary_bruteforce)
+        self.wifi_dict_btn.grid(row=5, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
+        self.wifi_dict_stop_btn = ttk.Button(step0, text="Stop", command=self._stop_dictionary_bruteforce)
+        self.wifi_dict_stop_btn.grid(row=5, column=1, sticky="w", pady=(2, 2))
+        self.wifi_dict_stop_btn.state(["disabled"])
+        self.wifi_dict_progress = ttk.Progressbar(step0, orient="horizontal", length=260, mode="determinate")
+        self.wifi_dict_progress.grid(row=5, column=2, sticky="w", padx=(10, 0), pady=(2, 2))
+        self.wifi_dict_status_var = tk.StringVar(value="dictionary attack pending")
+        tk.Label(step0, textvariable=self.wifi_dict_status_var, font=("Consolas", 9),
+                 bg=PANEL_BG, fg=GREY).grid(row=6, column=0, columnspan=4, sticky="w")
+        ttk.Label(step0, text="Real cracking tools (hashcat/John) don't brute-force literal multi-million-"
+                               "line files either -- they keep the base wordlist small and apply fast "
+                               "mutation rules (case, leet-speak, digit/year/symbol suffixes, two-word "
+                               "compounds) to it. This button does the same, tuned to the same ~3-million-"
+                               "candidate order of magnitude from ~550 base words, split across every CPU "
+                               "core -- full scan of all ~3M in a few seconds.",
+                  foreground=GREY, wraplength=820, justify="left").grid(
+            row=7, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
         self.wifi_discover_btn = ttk.Button(step0, text="\U0001F4E1  Discover devices on network",
                                              command=self._run_discovery)
         self.wifi_discover_btn.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
@@ -565,19 +624,26 @@ class SecureVoiceApp(tk.Tk):
                   foreground=GREY, wraplength=760, justify="left").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
+        last_play_row = ttk.Frame(self.active_opts)
+        last_play_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.play_intercepted_before_btn = ttk.Button(
+            last_play_row, text="\U0001F507  Play Last (BEFORE decrypt -- raw ciphertext/noise)",
+            command=self._play_last_intercepted_before_decrypt)
+        self.play_intercepted_before_btn.pack(side="left")
         self.play_intercepted_btn = ttk.Button(
-            self.active_opts, text="\U0001F50A  Play Last Intercepted Message",
+            last_play_row, text="\U0001F50A  Play Last (AFTER decrypt -- real audio)",
             command=self._play_last_intercepted)
-        self.play_intercepted_btn.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.play_intercepted_btn.pack(side="left", padx=(8, 0))
         ttk.Label(self.active_opts,
-                  text="Listen live to whatever the real sender just said -- only possible here, because "
-                       "only the full key-substitution relay ever holds a real session key.",
+                  text="Same last message, your choice of side: raw wire bytes (should sound like static) "
+                       "vs. what this relay actually recovered -- only possible here, because only the full "
+                       "key-substitution relay ever holds a real session key.",
                   foreground=GREY, wraplength=760, justify="left").grid(
             row=4, column=0, columnspan=3, sticky="w")
 
         ttk.Label(self.active_opts,
-                  text="Intercepted messages (always fully decrypted here -- listen to the ORIGINAL at your "
-                       "leisure, then pick what the receiver gets instead):",
+                  text="Intercepted messages (always fully decrypted here -- listen to the ORIGINAL, before "
+                       "or after decrypt, at your leisure, then pick what the receiver gets instead):",
                   foreground=GREY).grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 2))
         active_list_row = ttk.Frame(self.active_opts)
         active_list_row.grid(row=6, column=0, columnspan=3, sticky="we")
@@ -585,7 +651,10 @@ class SecureVoiceApp(tk.Tk):
         self.active_items_list.pack(side="left", fill="x", expand=True)
         active_btns = ttk.Frame(active_list_row)
         active_btns.pack(side="left", padx=(8, 0))
-        ttk.Button(active_btns, text="▶  Play original", command=self._play_selected_active_item).pack(fill="x", pady=(0, 4))
+        ttk.Button(active_btns, text="\U0001F507  Before decrypt",
+                   command=self._play_selected_active_item_before_decrypt).pack(fill="x", pady=(0, 4))
+        ttk.Button(active_btns, text="▶  After decrypt (original)",
+                   command=self._play_selected_active_item).pack(fill="x", pady=(0, 4))
         ttk.Button(active_btns, text="Refresh", command=self._refresh_active_items).pack(fill="x")
 
         sub_choice = ttk.Frame(self.active_opts)
@@ -700,6 +769,57 @@ class SecureVoiceApp(tk.Tk):
         self.log("INFO", f"Found the simulated network password "
                              f"{result.password!r} in {result.seconds:.2f}s "
                              f"({result.attempts_per_second:,.0f} attempts/sec)")
+        self.wifi_discover_btn.state(["!disabled"])
+
+    def _run_dictionary_bruteforce(self) -> None:
+        target = self.wifi_dict_target_var.get()
+        self.wifi_dict_btn.state(["disabled"])
+        self.wifi_dict_stop_btn.state(["!disabled"])
+        self.wifi_dict_progress.configure(value=0, maximum=100)
+        self.wifi_dict_status_var.set("expanding wordlist (~3M candidates) ...")
+        self._dict_stop_event = threading.Event()
+
+        def _on_progress(attempts, elapsed, total):
+            self.after(0, lambda: (
+                self.wifi_dict_progress.configure(value=attempts, maximum=max(total, 1)),
+                self.wifi_dict_status_var.set(
+                    f"trying ... {attempts:,}/{total:,} candidates, {elapsed:.1f}s elapsed"),
+            ))
+
+        def _run():
+            from securevoice.attacks.dictionary_bruteforce import brute_force_dictionary, expand_candidates
+            candidates = expand_candidates()
+            result = brute_force_dictionary(target, candidates=candidates,
+                                             on_progress=_on_progress, stop_event=self._dict_stop_event)
+            self.after(0, lambda: self._on_dictionary_bruteforce_done(result))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _stop_dictionary_bruteforce(self) -> None:
+        if getattr(self, "_dict_stop_event", None) is not None:
+            self._dict_stop_event.set()
+            self.wifi_dict_status_var.set("stopping ...")
+
+    def _on_dictionary_bruteforce_done(self, result) -> None:
+        self.wifi_dict_btn.state(["!disabled"])
+        self.wifi_dict_stop_btn.state(["disabled"])
+        self.wifi_dict_progress.configure(value=result.attempts, maximum=max(result.candidates_total, 1))
+        if not result.found:
+            self.wifi_dict_status_var.set(
+                f"dictionary attack did not find it ({result.attempts:,}/{result.candidates_total:,} "
+                f"candidates tried, {result.seconds:.2f}s) -- not in the base wordlist/rule set, or stopped")
+            self.log("WARNING", f"dictionary attack failed/stopped after {result.attempts:,}/"
+                                 f"{result.candidates_total:,} candidates in {result.seconds:.2f}s")
+            return
+        self._network_joined = True
+        note = " (case-insensitive match)" if result.case_insensitive_only else ""
+        self.wifi_dict_status_var.set(
+            f"✓ password found: {result.password!r}{note}  "
+            f"({result.attempts:,}/{result.candidates_total:,} candidates, {result.seconds:.2f}s, "
+            f"{result.attempts_per_second:,.0f}/sec)")
+        self.log("INFO", f"Found the network password via dictionary+rules attack: "
+                         f"{result.password!r}{note} in {result.seconds:.2f}s "
+                         f"({result.attempts_per_second:,.0f} candidates/sec)")
         self.wifi_discover_btn.state(["!disabled"])
 
     def _run_discovery(self) -> None:
@@ -830,8 +950,17 @@ class SecureVoiceApp(tk.Tk):
             r.replay_delay = float(self.replay_delay_var.get())
             r.drop_every_nth = int(self.drop_n_var.get()) if self.drop_var.get() else 0
         if hasattr(r, "substitute_path"):    # ActiveKeySubRelay
-            chosen = self.substitute_path_var.get()
-            r.substitute_path = chosen if (self.substitute_var.get() and chosen != "(no file chosen)") else None
+            # Never clobber a one-shot substitution a choice (a)/(b)/(c)
+            # button just armed -- those set substitute_once=True right
+            # after calling substitute_var.set(False) (to keep the sticky
+            # checkbox visually off), which fires THIS same trace; without
+            # this guard the sticky-checkbox branch below would reset
+            # substitute_path to None a moment before the once-armed value
+            # is written, which is fragile call-order coupling rather than
+            # a real guarantee.
+            if not r.substitute_once:
+                chosen = self.substitute_path_var.get()
+                r.substitute_path = chosen if (self.substitute_var.get() and chosen != "(no file chosen)") else None
 
     # -- Classical ciphers lab -----------------------------------------------
     def _build_lab_tab(self):
@@ -949,6 +1078,7 @@ class SecureVoiceApp(tk.Tk):
         if self.relay is not None:
             self._stop_mitm()
 
+        self._update_role_banner()
         self._build_network_fields()
         if self.role_var.get() == "MITM":
             self.notebook.select(self.mitm_tab.master.master)
@@ -1391,6 +1521,17 @@ class SecureVoiceApp(tk.Tk):
         else:
             messagebox.showinfo("Nothing intercepted yet", "No message has been intercepted yet.")
 
+    def _play_last_intercepted_before_decrypt(self):
+        r = self.relay
+        if r is None or not hasattr(r, "play_last_before_decrypt"):
+            messagebox.showinfo("No active relay", "Start the active key-substitution relay first.")
+            return
+        if r.play_last_before_decrypt():
+            self.log("WARNING", f"ACTIVE ATTACK: played back last intercepted {r.last_label} message "
+                                 f"BEFORE decrypt (raw ciphertext)")
+        else:
+            messagebox.showinfo("Nothing intercepted yet", "No message has been intercepted yet.")
+
     # -- Browsable passive-capture list (ask #2) ------------------------------
 
     def _refresh_passive_items(self) -> None:
@@ -1457,6 +1598,16 @@ class SecureVoiceApp(tk.Tk):
         if r.play_item(item_id):
             self.log("WARNING", f"ACTIVE ATTACK: operator listened to the ORIGINAL intercepted item #{item_id} "
                                  f"before deciding what to substitute it with")
+
+    def _play_selected_active_item_before_decrypt(self) -> None:
+        sel = self.active_items_list.curselection()
+        r = self.relay
+        if not sel or r is None or not hasattr(r, "play_item_before_decrypt"):
+            return
+        item_id = self._active_item_rows[sel[0]]
+        if r.play_item_before_decrypt(item_id):
+            self.log("WARNING", f"ACTIVE ATTACK: operator listened to the RAW CIPHERTEXT of intercepted "
+                                 f"item #{item_id} (before decrypt)")
 
     def _substitute_choice_passthrough(self) -> None:
         r = self.relay
