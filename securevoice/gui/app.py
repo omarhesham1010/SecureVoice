@@ -1420,7 +1420,8 @@ class SecureVoiceApp(tk.Tk):
                 # but skip the save (and the save keeps _live_recv_buf's
                 # own flush on disconnect from double-saving the same audio).
                 self._stop_live_speaker(save_history=False)
-        path = os.path.join(RECEIVED_DIR, f"received_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+        prefix = "livecall" if already_played_live else "received"
+        path = os.path.join(RECEIVED_DIR, f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.wav")
         audio_io.save_wav(path, pcm)
         if already_played_live:
             self.log("INFO", f"received a live-streamed message ({len(pcm)} bytes) -> saved to {path} "
