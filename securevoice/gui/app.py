@@ -160,6 +160,53 @@ class SecureVoiceApp(tk.Tk):
         box.pack(side="left", fill="both", expand=True)
         return box
 
+    # -- collapsible sections ---------------------------------------------
+    def _collapsible(self, parent, title, *, padding=10, fill="x", expand=False,
+                      pady=(0, 10), padx=0, start_open=True):
+        """A click-to-expand/collapse section: click its header to slide the
+        body in/out. Returns the body frame -- callers pack their widgets
+        into it exactly like they used to pack them into a plain LabelFrame.
+        """
+        outer = tk.Frame(parent, bg=BORDER)
+        outer.pack(fill=fill, expand=expand, pady=pady, padx=padx)
+        inner = tk.Frame(outer, bg=PANEL_BG)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        header = tk.Frame(inner, bg=HEADER_BG, cursor="hand2")
+        header.pack(fill="x")
+        arrow_var = tk.StringVar(value="▾" if start_open else "▸")
+        arrow_lbl = tk.Label(header, textvariable=arrow_var, bg=HEADER_BG, fg=self.accent,
+                              font=("Segoe UI", 10, "bold"), padx=8, pady=5)
+        arrow_lbl.pack(side="left")
+        title_lbl = tk.Label(header, text=title, bg=HEADER_BG, fg=self.accent,
+                              font=("Segoe UI", 10, "bold"), pady=5, anchor="w")
+        title_lbl.pack(side="left", fill="x", expand=True)
+
+        body = ttk.Frame(inner, padding=padding)
+        state = {"open": False}
+
+        def set_open(open_now):
+            if open_now == state["open"]:
+                return
+            state["open"] = open_now
+            if open_now:
+                body.pack(fill=("both" if fill == "both" else "x"), expand=(fill == "both"))
+                arrow_var.set("▾")
+            else:
+                body.pack_forget()
+                arrow_var.set("▸")
+
+        def toggle(_e=None):
+            set_open(not state["open"])
+
+        for w in (header, arrow_lbl, title_lbl):
+            w.bind("<Button-1>", toggle)
+        set_open(start_open)
+
+        self._section_headers = getattr(self, "_section_headers", [])
+        self._section_headers.append((header, arrow_lbl, title_lbl))
+        return body
+
     # ------------------------------------------------------------------ header
     def _build_header(self, default_role):
         header = ttk.Frame(self, style="Header.TFrame", padding=(16, 10))
@@ -293,11 +340,9 @@ class SecureVoiceApp(tk.Tk):
 
     # -- Call tab ---------------------------------------------------------
     def _build_call_tab(self):
-        self.net_frame = ttk.LabelFrame(self.call_tab, text="Network", style="Card.TLabelframe", padding=10)
-        self.net_frame.pack(fill="x", pady=(0, 10))
+        self.net_frame = self._collapsible(self.call_tab, "Network", padding=10)
 
-        audio_frame = ttk.LabelFrame(self.call_tab, text="Voice message / Live call", style="Card.TLabelframe", padding=10)
-        audio_frame.pack(fill="x", pady=(0, 10))
+        audio_frame = self._collapsible(self.call_tab, "Voice message / Live call", padding=10)
 
         mode_row = ttk.Frame(audio_frame)
         mode_row.pack(fill="x", pady=(0, 6))
@@ -331,9 +376,7 @@ class SecureVoiceApp(tk.Tk):
         self._live_recv_buf = deque(maxlen=MAX_MESSAGE_SECONDS * 1000 // CHUNK_MS)
         self._live_audio_lock = threading.Lock()
 
-        history_frame = ttk.LabelFrame(self.call_tab, text="Received messages (play again anytime)",
-                                        style="Card.TLabelframe", padding=10)
-        history_frame.pack(fill="x", pady=(0, 10))
+        history_frame = self._collapsible(self.call_tab, "Received messages (play again anytime)", padding=10)
         self.history_list = tk.Listbox(history_frame, height=4, font=("Consolas", 9))
         self.history_list.pack(side="left", fill="x", expand=True)
         hist_btns = ttk.Frame(history_frame)
@@ -342,9 +385,8 @@ class SecureVoiceApp(tk.Tk):
         ttk.Button(hist_btns, text="Refresh", command=self._refresh_history).pack(fill="x")
         self._refresh_history()
 
-        fp_frame = ttk.LabelFrame(self.call_tab, text="Peer identity fingerprint  (SHA-256 of their public key)",
-                                   style="Card.TLabelframe", padding=10)
-        fp_frame.pack(fill="x", pady=(0, 10))
+        fp_frame = self._collapsible(
+            self.call_tab, "Peer identity fingerprint  (SHA-256 of their public key)", padding=10)
         self.fp_var = tk.StringVar(value="(not connected yet)")
         self.fp_label = tk.Label(fp_frame, textvariable=self.fp_var, font=("Consolas", 12, "bold"),
                                   bg=PANEL_BG, fg=self.accent)
@@ -355,9 +397,8 @@ class SecureVoiceApp(tk.Tk):
                 "is a man-in-the-middle warning sign and will pop up a dialog automatically.")
         ttk.Label(self.call_tab, text=hint, foreground=GREY, wraplength=880, justify="left").pack(fill="x")
 
-        diagram_frame = ttk.LabelFrame(self.call_tab, text="Live pipeline (updates with Mode)",
-                                        style="Card.TLabelframe", padding=8)
-        diagram_frame.pack(fill="both", expand=True, pady=(10, 0))
+        diagram_frame = self._collapsible(self.call_tab, "Live pipeline (updates with Mode)",
+                                           padding=8, fill="both", expand=True, pady=(10, 0))
         self.pipeline_canvas = tk.Canvas(diagram_frame, bg=INPUT_BG, highlightthickness=0, height=140)
         self.pipeline_canvas.pack(fill="both", expand=True)
         self.pipeline_canvas.bind("<Configure>", lambda _e: self._draw_pipeline())
@@ -439,9 +480,8 @@ class SecureVoiceApp(tk.Tk):
 
     # -- MITM tab -----------------------------------------------------------
     def _build_mitm_tab(self):
-        step0 = ttk.LabelFrame(self.mitm_tab, text="Step 0: Wi-Fi password simulation",
-                                style="Card.TLabelframe", padding=10)
-        step0.pack(fill="x", pady=(0, 10))
+        step0 = self._collapsible(self.mitm_tab, "Step 0: Wi-Fi password simulation",
+                                   padding=10, start_open=False)
         pad = dict(padx=(0, 10), pady=4)
 
         self.wifi_skip_var = tk.BooleanVar(value=False)
@@ -499,8 +539,7 @@ class SecureVoiceApp(tk.Tk):
                   foreground=GREY, wraplength=820, justify="left").grid(
             row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
-        top = ttk.LabelFrame(self.mitm_tab, text="Relay network settings", style="Card.TLabelframe", padding=10)
-        top.pack(fill="x", pady=(0, 10))
+        top = self._collapsible(self.mitm_tab, "Relay network settings", padding=10)
         ttk.Label(top, text="Listen on port (Sender connects here):").grid(row=0, column=0, sticky="w", **pad)
         self.mitm_listen_port_var = tk.StringVar(value=str(PORT))
         ttk.Entry(top, textvariable=self.mitm_listen_port_var, width=8).grid(row=0, column=1, **pad)
@@ -525,9 +564,7 @@ class SecureVoiceApp(tk.Tk):
         self._network_joined = False
         self._unlock_relay_settings(False)
 
-        status = ttk.LabelFrame(self.mitm_tab, text="Live relay status (updates while running)",
-                                 style="Card.TLabelframe", padding=10)
-        status.pack(fill="x", pady=(0, 10))
+        status = self._collapsible(self.mitm_tab, "Live relay status (updates while running)", padding=10)
         self.mitm_link_var = tk.StringVar(value="not started")
         tk.Label(status, textvariable=self.mitm_link_var, font=("Consolas", 11, "bold"),
                  bg=PANEL_BG, fg=GREY).pack(anchor="w")
@@ -535,8 +572,7 @@ class SecureVoiceApp(tk.Tk):
         tk.Label(status, textvariable=self.mitm_stats_var, font=("Consolas", 10),
                  bg=PANEL_BG, fg=TEXT).pack(anchor="w")
 
-        choice = ttk.LabelFrame(self.mitm_tab, text="Attack type", style="Card.TLabelframe", padding=10)
-        choice.pack(fill="x", pady=(0, 10))
+        choice = self._collapsible(self.mitm_tab, "Attack type", padding=10)
         self.relay_type_var = tk.StringVar(value="transparent")
         ttk.Radiobutton(choice, text="Transparent relay — never touches the crypto "
                                       "(use for passive capture / tamper / replay)",
@@ -547,9 +583,8 @@ class SecureVoiceApp(tk.Tk):
                          variable=self.relay_type_var, value="active",
                          command=self._on_relay_type_change).pack(anchor="w")
 
-        self.transparent_opts = ttk.LabelFrame(self.mitm_tab, text="Passive + active hooks (transparent relay only)",
-                                                style="Card.TLabelframe", padding=10)
-        self.transparent_opts.pack(fill="x", pady=(0, 10))
+        self.transparent_opts = self._collapsible(
+            self.mitm_tab, "Passive + active hooks (transparent relay only)", padding=10)
 
         self.capture_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(self.transparent_opts, text="Passive capture (feeds entropy / ECB-leak / key-exposure analysis below)",
@@ -604,9 +639,8 @@ class SecureVoiceApp(tk.Tk):
                          command=self._refresh_passive_items).pack(fill="x")
         self._passive_item_rows: list[dict] = []   # parallel to passive_items_list rows
 
-        self.active_opts = ttk.LabelFrame(self.mitm_tab, text="Active attack (key-substitution relay only)",
-                                           style="Card.TLabelframe", padding=10)
-        self.active_opts.pack(fill="x", pady=(0, 10))
+        self.active_opts = self._collapsible(
+            self.mitm_tab, "Active attack (key-substitution relay only)", padding=10)
 
         self.substitute_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(self.active_opts,
@@ -694,8 +728,7 @@ class SecureVoiceApp(tk.Tk):
                     self.substitute_var):
             var.trace_add("write", _safe_sync)
 
-        tools = ttk.LabelFrame(self.mitm_tab, text="Offline cryptanalysis tools", style="Card.TLabelframe", padding=10)
-        tools.pack(fill="x", pady=(0, 10))
+        tools = self._collapsible(self.mitm_tab, "Offline cryptanalysis tools", padding=10, start_open=False)
         row1 = ttk.Frame(tools)
         row1.pack(fill="x")
         ttk.Button(row1, text="\U0001F50E  Run passive analysis on latest capture",
@@ -713,9 +746,8 @@ class SecureVoiceApp(tk.Tk):
                   wraplength=600, justify="left").pack(side="left", padx=(10, 0))
         self._update_decrypt_play_hint()
 
-        active_hint = ttk.LabelFrame(self.mitm_tab, text="What the receiver actually hears",
-                                      style="Card.TLabelframe", padding=10)
-        active_hint.pack(fill="x", pady=(10, 0))
+        active_hint = self._collapsible(self.mitm_tab, "What the receiver actually hears",
+                                         padding=10, pady=(10, 0), start_open=False)
         ttk.Label(active_hint,
                   text="By default (substitution checkbox above UNCHECKED), the active key-substitution relay "
                        "forwards the sender's REAL decrypted audio on to the receiver, unmodified -- only the "
@@ -1003,8 +1035,7 @@ class SecureVoiceApp(tk.Tk):
         self.lab_output = tk.Text(self.lab_tab, height=4, font=("Consolas", 10), state="disabled")
         self.lab_output.pack(fill="x", pady=(2, 10))
 
-        info_frame = ttk.LabelFrame(self.lab_tab, text="About this cipher", style="Card.TLabelframe", padding=10)
-        info_frame.pack(fill="both", expand=True)
+        info_frame = self._collapsible(self.lab_tab, "About this cipher", fill="both", expand=True, pady=0)
         self.cipher_info_var = tk.StringVar()
         ttk.Label(info_frame, textvariable=self.cipher_info_var, foreground=TEXT,
                   wraplength=880, justify="left").pack(anchor="nw", fill="both", expand=True)
@@ -1067,8 +1098,8 @@ class SecureVoiceApp(tk.Tk):
 
     # ------------------------------------------------------------------ log panel
     def _build_log_panel(self):
-        log_frame = ttk.LabelFrame(self, text="Event log  (also written to logs\\*.log)", style="Card.TLabelframe", padding=6)
-        log_frame.pack(fill="both", expand=False, padx=14, pady=(0, 10))
+        log_frame = self._collapsible(self, "Event log  (also written to logs\\*.log)", padding=6,
+                                       fill="both", expand=False, padx=14, pady=(0, 10))
         self.log_text = self._build_scrollable_text(log_frame, height=10, state="disabled", font=("Consolas", 9))
         self.log_text.tag_config("WARNING", foreground=AMBER, font=("Consolas", 9, "bold"))
         self.log_text.tag_config("INFO", foreground=TEXT)
@@ -1089,6 +1120,9 @@ class SecureVoiceApp(tk.Tk):
             self.fp_label.configure(fg=self.accent)
         if hasattr(self, "pipeline_canvas"):
             self._draw_pipeline()
+        for _header, arrow_lbl, title_lbl in getattr(self, "_section_headers", []):
+            arrow_lbl.configure(fg=self.accent)
+            title_lbl.configure(fg=self.accent)
         self._build_network_fields()
         if self.role_var.get() == "MITM":
             self.notebook.select(self.mitm_tab.master.master)
