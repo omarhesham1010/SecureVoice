@@ -802,14 +802,39 @@ class SecureVoiceApp(tk.Tk):
         self.substitute_once_var = tk.BooleanVar(value=False)
         ttk.Button(once_row, text="Let it through",
                    command=self._substitute_choice_passthrough).pack(side="left", padx=(0, 4))
-        ttk.Button(once_row, text="Record new, then swap",
-                   command=self._substitute_choice_record_now).pack(side="left", padx=4)
         ttk.Button(once_row, text="Use a saved .wav",
                    command=self._substitute_choice_use_existing_once).pack(side="left", padx=4)
+        self.record_once_btn = ttk.Button(once_row, text="\U0001F3A4  Record new now",
+                                           command=self._toggle_record_once)
+        self.record_once_btn.pack(side="left", padx=4)
+        self._recording_once = False
+        self._stop_record_once = threading.Event()
+        self._record_once_path: str | None = None
+
+        preview_row = ttk.Frame(self.active_opts)
+        preview_row.grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        self.record_once_status_var = tk.StringVar(value="")
+        ttk.Label(preview_row, textvariable=self.record_once_status_var, foreground=GREY).pack(
+            side="left", padx=(0, 8))
+        self.record_once_play_btn = ttk.Button(preview_row, text="▶ Play", command=self._play_record_once_preview)
+        self.record_once_play_btn.pack(side="left", padx=(0, 4))
+        self.record_once_confirm_btn = ttk.Button(preview_row, text="✓ Good, send this next",
+                                                   command=self._confirm_record_once)
+        self.record_once_confirm_btn.pack(side="left", padx=(0, 4))
+        self.record_once_discard_btn = ttk.Button(preview_row, text="✗ Discard, record again",
+                                                   command=self._discard_record_once)
+        self.record_once_discard_btn.pack(side="left")
+        for b in (self.record_once_play_btn, self.record_once_confirm_btn, self.record_once_discard_btn):
+            b.state(["disabled"])
+
         ttk.Label(self.active_opts,
-                  text="Applies to just the next intercepted message, then reverts to passthrough.",
+                  text="Applies to just the next intercepted message, then reverts to passthrough. 'Record "
+                       "new now' records → you listen to it here first → only 'Good, send this next' arms "
+                       "it -- nothing is sent to the receiver until you confirm. Recording here never pauses "
+                       "or mutes the relay itself: messages already flowing through keep arriving and keep "
+                       "showing up in the chat above exactly as normal.",
                   foreground=GREY, wraplength=760, justify="left").grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(0, 8))
+            row=6, column=0, columnspan=3, sticky="w", pady=(0, 8))
 
         self.substitute_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(self.active_opts,
@@ -824,6 +849,8 @@ class SecureVoiceApp(tk.Tk):
         self.substitute_record_btn = ttk.Button(sticky_row, text="\U0001F3A4  Record one now",
                                                  command=self._toggle_substitute_recording)
         self.substitute_record_btn.pack(side="left", padx=(4, 0))
+        ttk.Button(sticky_row, text="▶ Play",
+                   command=self._play_substitute_file).pack(side="left", padx=(4, 0))
         self._substitute_recording = False
         self._stop_substitute_record = threading.Event()
         ttk.Label(self.active_opts,
@@ -1090,6 +1117,26 @@ class SecureVoiceApp(tk.Tk):
         if path:
             self.substitute_path_var.set(path)
             self._sync_relay_options()
+
+    def _play_substitute_file(self) -> None:
+        """Plays back whichever .wav is currently armed as the substitute --
+        whether it got there via 'Choose .wav', 'Record one now', or one of
+        the (a)/(b)/(c) once-only buttons above (they all write the same
+        substitute_path_var) -- so the operator can confirm what the
+        receiver is about to hear without leaving the MITM window to dig
+        through the file picker or a folder."""
+        path = self.substitute_path_var.get()
+        if not path or path == "(no file chosen)":
+            messagebox.showinfo("No substitute file yet", "Choose, record, or use a .wav first.")
+            return
+        try:
+            pcm = audio_io.load_wav_pcm(path)
+        except OSError as e:
+            messagebox.showerror("Can't load this file", str(e))
+            return
+        if not audio_io.play_pcm(pcm):
+            messagebox.showwarning("No audio output device",
+                                    "Couldn't find a usable audio output device, so nothing was played.")
 
     def _sync_relay_options(self) -> None:
         """Apply the current checkbox/entry values onto whatever relay is
@@ -1974,22 +2021,76 @@ class SecureVoiceApp(tk.Tk):
             r.substitute_once = False
         self.log("INFO", "ACTIVE ATTACK: next intercepted message will be forwarded unmodified (choice a)")
 
-    def _substitute_choice_record_now(self) -> None:
-        """Records a brand-new replacement right now, then arms it as a
-        ONE-SHOT substitution for the very next intercepted message (choice
-        b) -- recording happens up front, same as the existing 'Record a
-        substitute message' button, because the relay thread can't pause a
-        live socket mid-flight to record interactively."""
-        def _after_record(path):
-            r = self.relay
-            self.substitute_path_var.set(path)
-            self.substitute_var.set(False)   # keep the sticky checkbox off
-            if r is not None and hasattr(r, "substitute_path"):
-                r.substitute_path = path
-                r.substitute_once = True
-            self.log("WARNING", f"ACTIVE ATTACK: recorded {path} and armed it as a one-shot substitute "
-                                 f"for the next intercepted message (choice b)")
-        self._record_substitute_for(_after_record)
+    def _toggle_record_once(self) -> None:
+        if not self._recording_once:
+            self._recording_once = True
+            self._stop_record_once.clear()
+            self.record_once_btn.configure(text="■  Stop recording")
+            self.record_once_status_var.set("recording ...")
+            for b in (self.record_once_play_btn, self.record_once_confirm_btn, self.record_once_discard_btn):
+                b.state(["disabled"])
+            threading.Thread(target=self._record_once_thread, daemon=True).start()
+        else:
+            self._stop_record_once.set()
+
+    def _record_once_thread(self) -> None:
+        """Recording runs on its own thread and only touches the
+        microphone -- it never pauses the relay's socket threads, so any
+        message already in flight through the MITM keeps arriving and
+        keeps showing up in the chat view above exactly as normal while
+        this is happening."""
+        pcm = audio_io.record_pcm(MAX_MESSAGE_SECONDS, stop_event=self._stop_record_once)
+        path = os.path.join(CAPTURE_DIR, f"substitute_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+        audio_io.save_wav(path, pcm)
+        self.after(0, lambda: self._finish_record_once(path))
+
+    def _finish_record_once(self, path: str) -> None:
+        """Recording is done but NOT yet armed -- the operator must listen
+        to it (Play) and explicitly confirm (Good, send this next) before
+        it replaces anything the receiver hears."""
+        self._recording_once = False
+        self._record_once_path = path
+        self.record_once_btn.configure(text="\U0001F3A4  Record new now")
+        self.record_once_status_var.set(f"recorded: {os.path.basename(path)} -- listen below, then confirm")
+        for b in (self.record_once_play_btn, self.record_once_confirm_btn, self.record_once_discard_btn):
+            b.state(["!disabled"])
+        self.log("INFO", f"recorded a candidate substitute -> {path} (not armed yet, waiting for confirmation)")
+
+    def _play_record_once_preview(self) -> None:
+        if not self._record_once_path:
+            return
+        try:
+            pcm = audio_io.load_wav_pcm(self._record_once_path)
+        except OSError as e:
+            messagebox.showerror("Can't load this file", str(e))
+            return
+        if not audio_io.play_pcm(pcm):
+            messagebox.showwarning("No audio output device",
+                                    "Couldn't find a usable audio output device, so nothing was played.")
+
+    def _confirm_record_once(self) -> None:
+        if not self._record_once_path:
+            return
+        path = self._record_once_path
+        r = self.relay
+        self.substitute_path_var.set(path)
+        self.substitute_var.set(False)   # keep the sticky checkbox off
+        if r is not None and hasattr(r, "substitute_path"):
+            r.substitute_path = path
+            r.substitute_once = True
+        self.log("WARNING", f"ACTIVE ATTACK: confirmed {path} and armed it as a one-shot substitute "
+                             f"for the next intercepted message (choice b)")
+        self._reset_record_once_preview()
+
+    def _discard_record_once(self) -> None:
+        self.log("INFO", "discarded the recorded candidate substitute -- record again when ready")
+        self._reset_record_once_preview()
+
+    def _reset_record_once_preview(self) -> None:
+        self._record_once_path = None
+        self.record_once_status_var.set("")
+        for b in (self.record_once_play_btn, self.record_once_confirm_btn, self.record_once_discard_btn):
+            b.state(["disabled"])
 
     def _substitute_choice_use_existing_once(self) -> None:
         path = filedialog.askopenfilename(title="Choose replacement .wav", initialdir=RECEIVED_DIR,
@@ -2005,13 +2106,6 @@ class SecureVoiceApp(tk.Tk):
         self.log("WARNING", f"ACTIVE ATTACK: armed {path} as a one-shot substitute for the next "
                              f"intercepted message (choice c)")
 
-    def _record_substitute_for(self, on_done) -> None:
-        def _run():
-            pcm = audio_io.record_pcm(MAX_MESSAGE_SECONDS, stop_event=threading.Event())
-            path = os.path.join(CAPTURE_DIR, f"substitute_{time.strftime('%Y%m%d_%H%M%S')}.wav")
-            audio_io.save_wav(path, pcm)
-            self.after(0, lambda: on_done(path))
-        threading.Thread(target=_run, daemon=True).start()
 
     def _run_passive_analysis(self):
         files = sorted(
