@@ -121,11 +121,18 @@ def capture_handshake(mon: str, bssid: str, channel: int, essid: str,
         start = time.time()
         try:
             got_it = False
+            last_update = 0.0
             while time.time() - start < timeout:
                 if os.path.exists(cap_path) and has_handshake(cap_path, bssid):
                     say("WPA handshake captured!")
                     got_it = True
                     break
+                elapsed = time.time() - start
+                if elapsed - last_update >= 10:
+                    last_update = elapsed
+                    size = os.path.getsize(cap_path) if os.path.exists(cap_path) else 0
+                    say(f"still listening ... {elapsed:.0f}s elapsed, {size} bytes captured, "
+                        f"no handshake yet -- press 'Disrupt network' now if a client isn't reconnecting")
                 time.sleep(2)
             if not got_it:
                 say("timed out -- press 'Disrupt network (deauth)' while capturing, or try again")
