@@ -360,7 +360,19 @@ class LiveSpeakerStreamer:
         relay with none of a real mic's natural pacing between them --
         used to all sit in the queue and then get discarded here, unheard.
         Pass wait_for_drain=False for an immediate hard stop (e.g. the app
-        closing)."""
+        closing).
+
+        Bug fix: max_wait used to be a flat ceiling no matter how much was
+        actually queued -- fine for a real-time live call (at most ~1s is
+        ever left queued by the time it ends), but wrong whenever a whole
+        call arrives as one fast burst with none of a live call's natural
+        pacing (e.g. the Active relay's Hold mode, which buffers an entire
+        held live call and releases it all at once via send_message): the
+        full call could still be sitting in the queue when stop() is
+        called right after the burst's END arrives, and the flat 2s cap
+        cut playback off after only ~2 seconds, discarding the rest.
+        max_wait is now a floor, not a ceiling -- the wait scales with
+        however much is actually queued."""
         if self._stream is None and self._armed and not self._queue.empty():
             # A message shorter than PREBUFFER_CHUNKS (e.g. a single
             # chunk) never crossed the threshold to open the stream at
@@ -368,7 +380,8 @@ class LiveSpeakerStreamer:
             # rather than silently discarding it below.
             self._open_stream()
         if self._stream is not None and wait_for_drain:
-            deadline = time.time() + max_wait
+            needed = self._queue.qsize() * (CHUNK_MS / 1000.0)
+            deadline = time.time() + max(max_wait, needed + 0.5)
             while not self._queue.empty() and time.time() < deadline:
                 time.sleep(0.02)
             # the callback may have just pulled the last chunk off the

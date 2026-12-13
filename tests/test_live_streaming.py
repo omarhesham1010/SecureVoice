@@ -215,6 +215,35 @@ class TestLiveSpeakerStreamerPrebuffersAgainstJitter(unittest.TestCase):
         speaker.stop(wait_for_drain=False)
         self.assertEqual(opened, [True], "a short message's only chunk(s) never got played at all")
 
+    def test_stop_waits_longer_than_max_wait_when_a_lot_is_still_queued(self):
+        """Regression: stop()'s drain wait used to be capped at a flat
+        max_wait (2s) no matter how much was actually queued -- fine for a
+        real-time live call (at most ~1s is ever left at hangup), but
+        wrong for a whole call delivered as one fast burst with none of a
+        live call's natural pacing (e.g. the Active relay's Hold mode,
+        which buffers an entire held live call and releases it all at
+        once via send_message): the END arrives right behind the burst,
+        so stop() used to get called while most of a long call was still
+        queued, and the flat 2s cap cut it off there, discarding the rest.
+        Here nothing drains the queue (no real audio device), so a correct
+        stop() must block for roughly queued-seconds, not just max_wait."""
+        speaker = audio_io.LiveSpeakerStreamer()
+        speaker._armed = True
+        speaker._open_stream = lambda: setattr(speaker, "_stream", object())
+
+        n_chunks = 20  # 20 * CHUNK_MS(200ms) = 4s of queued audio
+        for _ in range(n_chunks):
+            speaker.push(b"\x00\x00" * 100)
+
+        start = time.time()
+        speaker.stop()  # default max_wait=2.0 -- must not cap the wait at that
+        elapsed = time.time() - start
+        expected_floor = n_chunks * (CHUNK_MS / 1000.0)
+        self.assertGreater(elapsed, expected_floor * 0.8,
+                            f"stop() returned after only {elapsed:.2f}s with {n_chunks} chunks "
+                            f"({expected_floor:.2f}s worth) still queued -- it must wait for "
+                            f"what's actually queued, not just the flat max_wait floor")
+
 
 class TestVoiceMessageModeRegression(unittest.TestCase):
     """Confirms the pre-existing send_message/start_receiving(on_message_pcm)
