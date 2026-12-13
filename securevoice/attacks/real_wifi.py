@@ -146,39 +146,6 @@ def has_handshake(cap: str, bssid: str) -> bool:
     except Exception:
         return False
 
-def crack_handshake(cap_path: str, bssid: str, wordlist: str,
-                    on_event=None, stop_event=None) -> RealWifiResult:
-    _require("aircrack-ng")
-    say = (lambda m: on_event(m)) if on_event else (lambda m: None)
-    if not os.path.exists(wordlist):
-        return RealWifiResult(False, detail=f"wordlist not found: {wordlist}")
-    if not has_handshake(cap_path, bssid):
-        return RealWifiResult(False, detail="no complete WPA handshake in this capture")
-    say(f"aircrack-ng running with {os.path.basename(wordlist)} ...")
-    start = time.perf_counter()
-    # aircrack-ng prints "KEY FOUND! [ <key> ]" to its normal stdout the
-    # moment a match is found, with no need for -l (which writes to a
-    # FILE, not stdout, and isn't how the key is recovered here) -- so a
-    # single regex against the live output is the whole mechanism, no
-    # fallback heuristic over trailing lines required.
-    proc = subprocess.Popen(["sudo", "aircrack-ng", "-w", wordlist, "-b", bssid, cap_path],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
-    tail, found = [], None
-    for line in proc.stdout:
-        line = line.rstrip()
-        if line: tail.append(line); tail = tail[-30:]
-        m = re.search(r"KEY FOUND! \[\s*(.+?)\s*\]", line)
-        if m:
-            found = m.group(1); break
-        if stop_event is not None and stop_event.is_set():
-            proc.terminate(); break
-    elapsed = time.perf_counter() - start
-    if found:
-        say(f"KEY FOUND: {found}")
-        return RealWifiResult(True, found, elapsed, "\n".join(tail))
-    return RealWifiResult(False, seconds=elapsed, detail="\n".join(tail[-6:]) or "stopped/not in wordlist")
-
-
 # ---------------------------------------------------------------------------
 # Real handshake cracking driven by the project's OWN candidate generator
 # (attacks/dictionary_bruteforce.py) instead of a saved wordlist file:

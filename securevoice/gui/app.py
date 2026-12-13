@@ -1239,6 +1239,7 @@ class SecureVoiceApp(tk.Tk):
             return
         self.wifi_capture_btn.state(["disabled"])
         self._real_wifi_stop = threading.Event()
+        self._wifi_capture_running = True
 
         def _run():
             try:
@@ -1250,20 +1251,22 @@ class SecureVoiceApp(tk.Tk):
                 self.log("ERROR", f"[real-wifi] capture failed: {e}")
                 self.after(0, lambda: self.wifi_real_status_var.set(f"capture failed: {e}"))
                 self.after(0, lambda: self.wifi_capture_btn.state(["!disabled"]))
+                self._wifi_capture_running = False
 
         threading.Thread(target=_run, daemon=True).start()
 
     def _on_real_capture_done(self, cap_path, ap) -> None:
         self.wifi_capture_btn.state(["!disabled"])
+        self._wifi_capture_running = False
         if not cap_path:
             self.wifi_real_status_var.set(
-                "no handshake captured -- press 'Disrupt network (deauth)' while a client "
-                "is connected, then capture again")
+                "no handshake captured -- press 'Capture handshake' to start listening, THEN "
+                "'Disrupt network (deauth)' while it's still running, then capture again")
             return
         self._wifi_capture_path = cap_path
         self._wifi_capture_bssid = ap.bssid
         self.wifi_real_status_var.set(
-            f"handshake saved: {cap_path} -- choose a wordlist and press Crack")
+            f"handshake saved: {cap_path} -- choose a candidate tier and press Crack")
         self.log("INFO", f"[real-wifi] handshake for {ap.essid} ({ap.bssid}) -> {cap_path}")
         self.wifi_crackreal_btn.state(["!disabled"])
 
@@ -1307,12 +1310,22 @@ class SecureVoiceApp(tk.Tk):
                 "They will be forced to reconnect. Only do this on your own demo network."):
             return
 
+        if not getattr(self, "_wifi_capture_running", False):
+            if not messagebox.askyesno(
+                    "Capture isn't running",
+                    "'Capture handshake' isn't running yet. The handshake happens within "
+                    "milliseconds of a client reconnecting, so starting the capture AFTER "
+                    "deauth will almost always miss it.\n\n"
+                    "Start 'Capture handshake' FIRST, then come back and press Disrupt "
+                    "while it's listening.\n\nSend the deauth anyway?"):
+                return
+
         def _run():
             try:
                 mon = self._ensure_wifi_monitor()
                 ok = real_wifi.deauth_clients(mon, ap.bssid, count=5, on_event=self._real_wifi_event)
                 self.after(0, lambda: self.wifi_real_status_var.set(
-                    "deauth sent -- clients are reconnecting; press 'Capture handshake' NOW"
+                    "deauth sent -- handshake should land in the running capture any moment now"
                     if ok else "deauth failed (packet injection blocked?)"))
             except Exception as e:
                 self.log("ERROR", f"[real-wifi] deauth failed: {e}")
