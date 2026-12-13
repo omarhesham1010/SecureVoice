@@ -61,6 +61,7 @@ from Crypto.Cipher import AES, DES
 from Crypto.Util.Padding import unpad
 
 from securevoice.attacks.bruteforce import brute_force_weak_pin
+from securevoice.audio_io import save_wav
 from securevoice.config import CAPTURE_DIR
 from securevoice.crypto.kdf import derive_weak_des_key
 from securevoice.net.framing import send_msg, recv_msg, b64d, b64e
@@ -323,6 +324,28 @@ class TransparentRelay:
                     item["reason"] = None
             except (ValueError, KeyError):
                 item["reason"] = "🔒 encrypted, no key recovered (decrypt attempt failed)"
+        if item["decryptable"]:
+            # Mirrors what the Active relay already does for every item it
+            # decrypts -- a saved .wav on disk, plus a loud log line, is
+            # tangible proof (for a demo/professor) that a purely passive
+            # eavesdropper recovers the exact same plaintext an active MITM
+            # does whenever the session is in insecure mode; nothing here
+            # changes what gets relayed (this listener never touches the
+            # wire), only what's shown/kept about what it overheard.
+            # Saved on a background thread, not here: this runs on the
+            # relay's own _pump loop, which also has to turn around and
+            # forward this same END to the real peer -- a blocking disk
+            # write here delays that forwarding and was observed to
+            # occasionally starve/destabilize the DES-PIN brute-force
+            # timing in other passive-capture tests running right after.
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            path = os.path.join(CAPTURE_DIR, f"passive_intercepted_{direction}_{stamp}_{item['id']}.wav")
+            item["saved_path"] = path
+            pcm_to_save = item["pcm"]
+            threading.Thread(target=save_wav, args=(path, pcm_to_save), daemon=True).start()
+            self.on_event("WARNING", f"PASSIVE CAPTURE: fully decrypted a {direction} message "
+                                      f"({len(pcm_to_save)} bytes of raw audio) -> saving to {path} "
+                                      f"-- a silent eavesdropper reads this just as easily as an active MITM would")
         self.captured_items.append(item)
 
     def list_items(self) -> list[dict]:

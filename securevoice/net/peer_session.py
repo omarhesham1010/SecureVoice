@@ -75,6 +75,9 @@ class PeerSession:
     # decryption" play/inspect the actual wire bytes, not just know a chunk
     # arrived. None after an END/ERROR message, since those carry no ct.
     last_recv_ct: Optional[bytes] = field(default=None, init=False)
+    # Set by recv_chunk() on every END -- whether the SENDER declared that
+    # message/call a genuine live call (see VoiceLink.send_end/send_message).
+    last_recv_was_live: bool = field(default=False, init=False)
 
     # -- handshake ------------------------------------------------------
     def _exchange_hello(self, sock: socket.socket) -> None:
@@ -165,6 +168,13 @@ class PeerSession:
                 if seq <= self.last_recv_seq:
                     raise ReplayError("replayed END")
                 self.last_recv_seq = seq
+            # Metadata only, not authenticated by the hardened-mode MAC
+            # (which still only covers seq/len) -- it's purely a UI hint
+            # for "was this a genuine live call or a discrete push-to-talk
+            # message", never relied on for security, so a tampered value
+            # here can at worst mislabel a chat bubble, not break anything
+            # the crypto actually protects.
+            self.last_recv_was_live = bool(msg.get("live", False))
             return "END", msg.get("len")
         if msg["type"] != "CHUNK":
             return "ERROR", f"unexpected message type {msg['type']}"
@@ -192,8 +202,8 @@ class PeerSession:
         self.last_recv_seq = chunk.seq
         return chunk.seq, pcm
 
-    def send_end(self, sock: socket.socket, total_bytes: int | None = None) -> None:
-        msg = {"type": "END", "len": total_bytes}
+    def send_end(self, sock: socket.socket, total_bytes: int | None = None, live: bool = False) -> None:
+        msg = {"type": "END", "len": total_bytes, "live": bool(live)}
         if self.mode == MODE_HARDENED:
             seq = self.send_seq
             self.send_seq += 1

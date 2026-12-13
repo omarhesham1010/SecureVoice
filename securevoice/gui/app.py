@@ -1477,7 +1477,6 @@ class SecureVoiceApp(tk.Tk):
         self._set_status("connected")
         self._update_call_mode_lock()
         self._live_chunk_seen = False
-        self._live_chunk_times: list[float] = []
         # Flexibility fix: always register BOTH callbacks, regardless of
         # the LOCAL call_mode_var -- the receiver can't know in advance
         # which way the peer will choose to send on any given turn (that
@@ -1487,7 +1486,7 @@ class SecureVoiceApp(tk.Tk):
         # redundant full-message playback when the chunks were already
         # played live as they arrived (see _on_live_chunk_received).
         link.start_receiving(
-            self._on_message_received,
+            lambda pcm: self._on_message_received(link, pcm),
             on_live_chunk=lambda pcm: self._on_live_chunk_received(link, pcm),
             on_closed=lambda: self.after(0, self._finish_link, link, "idle"),
         )
@@ -1509,12 +1508,10 @@ class SecureVoiceApp(tk.Tk):
         self.fp_var.set("(not connected yet)")
         self.log("INFO", "disconnected")
 
-    def _on_message_received(self, pcm: bytes) -> None:
+    def _on_message_received(self, link, pcm: bytes) -> None:
         with self._live_audio_lock:
             already_played_live = self._live_chunk_seen
-            chunk_times = self._live_chunk_times
             self._live_chunk_seen = False
-            self._live_chunk_times = []
             if already_played_live:
                 # This message's chunks were already pushed to the speaker
                 # and played the instant each one arrived, so playing the
@@ -1525,19 +1522,18 @@ class SecureVoiceApp(tk.Tk):
                 # disconnect from double-saving the same audio).
                 self._stop_live_speaker(save_history=False)
         # The wire protocol has no separate framing for "live call" vs
-        # "push-to-talk message" -- every chunk of EITHER kind arrives
-        # through the exact same on_live_chunk path, so already_played_live
-        # alone can't tell them apart (it was always True, mislabeling every
-        # ordinary voice message as a live call). What genuinely differs is
-        # the real-time spacing between chunks: a real live call streams
-        # chunks ~CHUNK_MS apart as the mic captures them, while a
-        # push-to-talk message was recorded first and its chunks all land
-        # within a few ms of each other regardless of network speed.
-        was_real_live_call = False
-        if already_played_live and len(chunk_times) >= 2:
-            span = chunk_times[-1] - chunk_times[0]
-            avg_gap_ms = span * 1000 / (len(chunk_times) - 1)
-            was_real_live_call = avg_gap_ms > CHUNK_MS * 0.5
+        # "push-to-talk message" at the CHUNK level -- every chunk of
+        # either kind arrives through the exact same on_live_chunk path, so
+        # already_played_live alone can't tell them apart. What DOES say
+        # which one this was is the sender's own explicit declaration on
+        # this message's END (VoiceLink.last_recv_was_live, set by
+        # send_message(live=...)/start_live_call_send) -- trustworthy even
+        # through the active MITM relay, which now forwards that same flag
+        # rather than the receiver trying to re-derive it from chunk
+        # arrival timing (unreliable once a relay's own latency/jitter is
+        # in the path -- that guesswork is what used to mislabel either
+        # everything or nothing as "live call").
+        was_real_live_call = link.last_recv_was_live
         prefix = "livecall" if was_real_live_call else "received"
         path = os.path.join(RECEIVED_DIR, f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.wav")
         audio_io.save_wav(path, pcm)
@@ -1555,7 +1551,6 @@ class SecureVoiceApp(tk.Tk):
             if self.link is not link:
                 return
             self._live_chunk_seen = True
-            self._live_chunk_times.append(time.time())
             if self._live_speaker is None:
                 self._live_speaker = audio_io.LiveSpeakerStreamer()
                 self._live_speaker.start()
@@ -1861,7 +1856,8 @@ class SecureVoiceApp(tk.Tk):
             for it in r.list_items():
                 rows.append({"live": True, "id": it["id"], "dir": it["dir"],
                              "n_chunks": it["n_chunks"], "decryptable": it["decryptable"],
-                             "reason": it["reason"], "source": "this session"})
+                             "reason": it["reason"], "source": "this session",
+                             "saved_path": it.get("saved_path")})
         return rows
 
     def _disk_passive_rows(self) -> list[dict]:
@@ -1949,11 +1945,28 @@ class SecureVoiceApp(tk.Tk):
         tk.Label(bubble, text=f"{who}  ·  {row['source']}", bg=bubble_bg, fg=bubble_fg,
                  font=("Segoe UI", 8, "bold")).pack(anchor="w")
         if row["decryptable"]:
+            # Loud and explicit on purpose -- this is the whole point of the
+            # passive-capture demo: a listener that never touches the wire
+            # (never alters, delays, or even acknowledges a single packet)
+            # still walks away with the exact plaintext audio, fully
+            # recovered, same as what the active key-substitution MITM
+            # shows on its own tab -- so "we only listened" is already
+            # enough to read everything, and from there tampering with it
+            # (the active tab) is just one more step, not a different
+            # capability.
+            tk.Label(bubble, text="\U0001F513  FULLY DECRYPTED -- nothing on the wire protected this",
+                     bg=bubble_bg, fg="#FFD54A", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(2, 0))
             tk.Label(bubble, text=f"\U0001F3A4  voice message ({row['n_chunks']} chunks)",
-                     bg=bubble_bg, fg=bubble_fg, font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 4))
-            tk.Button(bubble, text="▶ Play", command=lambda r=row: self._play_passive_row(r),
+                     bg=bubble_bg, fg=bubble_fg, font=("Segoe UI", 10)).pack(anchor="w", pady=(0, 4))
+            btn_row = tk.Frame(bubble, bg=bubble_bg)
+            btn_row.pack(anchor="w")
+            tk.Button(btn_row, text="▶ Play", command=lambda r=row: self._play_passive_row(r),
                       bg=bubble_bg, fg=bubble_fg, activebackground=bubble_bg, activeforeground=bubble_fg,
-                      relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+                      relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left")
+            saved_path = row.get("saved_path")
+            if saved_path:
+                tk.Label(btn_row, text=f"  saved to {os.path.basename(saved_path)}",
+                         bg=bubble_bg, fg=GREY, font=("Segoe UI", 8, "italic")).pack(side="left")
         else:
             tk.Label(bubble, text=f"\U0001F512  {row['reason']}", bg=bubble_bg, fg=bubble_fg,
                      font=("Segoe UI", 9, "italic"), wraplength=360, justify="left").pack(anchor="w", pady=(2, 0))
@@ -2025,7 +2038,12 @@ class SecureVoiceApp(tk.Tk):
 
         tk.Label(bubble, text=f"{who}  ·  #{it['id']}", bg=bubble_bg, fg=bubble_fg,
                  font=("Segoe UI", 8, "bold")).pack(anchor="w")
-        status_text = "✋  HELD -- waiting for your decision" if is_held else "\U0001F3A4  voice message (fully decrypted)"
+        if is_held:
+            status_text = "✋  HELD -- waiting for your decision"
+        elif it.get("was_live"):
+            status_text = "\U0001F4DE  live call (fully decrypted)"
+        else:
+            status_text = "\U0001F3A4  voice message (fully decrypted)"
         tk.Label(bubble, text=status_text, bg=bubble_bg, fg=bubble_fg,
                  font=("Segoe UI", 10, "bold" if is_held else "normal")).pack(anchor="w", pady=(2, 4))
         btn_row = tk.Frame(bubble, bg=bubble_bg)

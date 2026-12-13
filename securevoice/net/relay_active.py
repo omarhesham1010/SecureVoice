@@ -157,15 +157,15 @@ class ActiveKeySubRelay:
         self.connected = True
 
         self.link_to_a.start_receiving(
-            lambda pcm: self._forward(pcm, self.link_to_b, "A->B"),
+            lambda pcm: self._forward(pcm, self.link_to_a, self.link_to_b, "A->B"),
             on_live_chunk=lambda chunk: self._forward_live_chunk(chunk, self.link_to_b, "A->B"),
-            on_end=lambda total: self._forward_end(total, self.link_to_b, "A->B"),
+            on_end=lambda total: self._forward_end(total, self.link_to_a, self.link_to_b, "A->B"),
             on_raw_chunk=lambda ct: self._collect_raw_chunk(ct, "A->B"),
         )
         self.link_to_b.start_receiving(
-            lambda pcm: self._forward(pcm, self.link_to_a, "B->A"),
+            lambda pcm: self._forward(pcm, self.link_to_b, self.link_to_a, "B->A"),
             on_live_chunk=lambda chunk: self._forward_live_chunk(chunk, self.link_to_a, "B->A"),
-            on_end=lambda total: self._forward_end(total, self.link_to_a, "B->A"),
+            on_end=lambda total: self._forward_end(total, self.link_to_b, self.link_to_a, "B->A"),
             on_raw_chunk=lambda ct: self._collect_raw_chunk(ct, "B->A"),
         )
 
@@ -279,7 +279,7 @@ class ActiveKeySubRelay:
                 self.on_event("WARNING", f"[{label}] live substitute chunk failed: {e}")
             self._live_sub_idx[label] += 1
 
-    def _forward(self, pcm: bytes, outgoing_link: VoiceLink, label: str) -> None:
+    def _forward(self, pcm: bytes, incoming_link: VoiceLink, outgoing_link: VoiceLink, label: str) -> None:
         """Fires on END for a message that fit under the MAX_MESSAGE_SECONDS
         buffering cap (see on_end/_forward_end for the past-the-cap case).
         Always saves+logs the full plaintext for the capture archive and
@@ -303,8 +303,14 @@ class ActiveKeySubRelay:
         self.last_label = label
         self.last_ct = ct
         self._item_seq += 1
+        # was_live comes straight from the real sender's own explicit
+        # declaration on this message's END (see VoiceLink.last_recv_was_live),
+        # not guessed from chunk timing -- reliable even across this relay's
+        # own extra latency/jitter, and correct for Hold mode too (where
+        # _live_forwarded is never set, since hold_mode never streams chunks
+        # live in the first place).
         item = {"id": self._item_seq, "label": label, "t": time.time(), "pcm": pcm, "ct": ct,
-                "held": False, "action": None}
+                "held": False, "action": None, "was_live": incoming_link.last_recv_was_live}
         self.intercepted_items.append(item)
 
         self._msg_in_progress[label] = False
@@ -335,7 +341,7 @@ class ActiveKeySubRelay:
                 self.on_event("WARNING", f"could not load substitute file {sub_path}: {e}, "
                                           f"forwarding the real message instead")
 
-        outgoing_link.send_message(out_pcm)
+        outgoing_link.send_message(out_pcm, live=item["was_live"])
 
     def _hold_for_review(self, item: dict, outgoing_link: VoiceLink, label: str) -> None:
         """Hold mode: this message is forwarded nowhere until the operator
@@ -363,7 +369,7 @@ class ActiveKeySubRelay:
                 out_pcm = item["pcm"]
         else:
             out_pcm = item["pcm"]
-        outgoing_link.send_message(out_pcm)
+        outgoing_link.send_message(out_pcm, live=item.get("was_live", False))
         self.on_event("WARNING", f"ACTIVE ATTACK: message #{item['id']} resolved "
                                   f"({'substituted' if action == 'substitute' else 'forwarded unmodified'}) and sent on")
 
@@ -379,7 +385,7 @@ class ActiveKeySubRelay:
                 return True
         return False
 
-    def _forward_end(self, total_bytes, outgoing_link: VoiceLink, label: str) -> None:
+    def _forward_end(self, total_bytes, incoming_link: VoiceLink, outgoing_link: VoiceLink, label: str) -> None:
         """Fires on EVERY END, even one that arrives after on_message_pcm's
         own MAX_MESSAGE_SECONDS buffering cap suppressed `_forward` for this
         message (a live call longer than that cap) -- without this, a long
@@ -393,7 +399,8 @@ class ActiveKeySubRelay:
             self._live_forwarded[label] = False
             self._msg_in_progress[label] = False
             try:
-                outgoing_link.send_end(total_bytes=total_bytes if isinstance(total_bytes, int) else None)
+                outgoing_link.send_end(total_bytes=total_bytes if isinstance(total_bytes, int) else None,
+                                        live=incoming_link.last_recv_was_live)
             except OSError as e:
                 self.on_event("WARNING", f"[{label}] live relay END failed: {e}")
 

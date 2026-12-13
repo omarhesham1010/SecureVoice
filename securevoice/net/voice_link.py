@@ -62,6 +62,13 @@ class VoiceLink:
         self._recv_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._send_lock = threading.Lock()
+        # Set on every END this link receives, straight from the sender's
+        # own explicit declaration (see send_message/send_chunk+send_end
+        # and start_live_call_send below) -- callers read it right when
+        # on_message_pcm/on_end fires for that same END, instead of trying
+        # to GUESS live-vs-discrete from chunk arrival timing, which is
+        # unreliable once a relay (extra latency/jitter) sits in between.
+        self.last_recv_was_live: bool = False
 
         self.own_priv_key, self.own_pub_pem = keymod.load_or_create_identity(my_name)
         kwargs = dict(
@@ -140,14 +147,14 @@ class VoiceLink:
             self.on_event("INFO", f"{self.peer_name} fingerprint accepted: {self.session.peer_fingerprint}")
 
     # -- sending ------------------------------------------------------------
-    def send_message(self, pcm_bytes: bytes) -> int:
+    def send_message(self, pcm_bytes: bytes, *, live: bool = False) -> int:
         from securevoice.audio_io import chunk_pcm
         n = 0
         with self._send_lock:
             for piece in chunk_pcm(pcm_bytes):
                 self.session.send_chunk(self._sock, piece)
                 n += 1
-            self.session.send_end(self._sock, total_bytes=len(pcm_bytes))
+            self.session.send_end(self._sock, total_bytes=len(pcm_bytes), live=live)
         self.on_event("INFO", f"sent 1 message ({n} chunks, {len(pcm_bytes)} bytes of audio) to {self.peer_name}")
         return n
 
@@ -162,11 +169,11 @@ class VoiceLink:
         with self._send_lock:
             self.session.send_chunk(self._sock, pcm_bytes)
 
-    def send_end(self, total_bytes: int | None = None) -> None:
+    def send_end(self, total_bytes: int | None = None, *, live: bool = False) -> None:
         """Sends the END marker that closes out a message/call segment,
         without re-sending any chunks (see send_chunk)."""
         with self._send_lock:
-            self.session.send_end(self._sock, total_bytes=total_bytes)
+            self.session.send_end(self._sock, total_bytes=total_bytes, live=live)
 
     # -- receiving (background thread) ---------------------------------------
     def start_receiving(self, on_message_pcm, on_live_chunk=None, *, on_closed=None, on_end=None, on_raw_chunk=None) -> None:
@@ -208,6 +215,7 @@ class VoiceLink:
                     return
                 if seq == "END":
                     total_bytes = pcm  # recv_chunk returns ("END", total_bytes)
+                    self.last_recv_was_live = self.session.last_recv_was_live
                     if buf and not overflow:
                         full = b"".join(buf)
                         if isinstance(total_bytes, int) and 0 <= total_bytes <= len(full):
@@ -296,7 +304,7 @@ class VoiceLink:
             if not self._stop.is_set() and not send_failed.is_set():
                 try:
                     with self._send_lock:
-                        self.session.send_end(self._sock, total_bytes=total_bytes)
+                        self.session.send_end(self._sock, total_bytes=total_bytes, live=True)
                 except OSError as exc:
                     self.on_event("WARNING", f"live END failed: {exc}")
                 self.on_event("INFO", f"live call send ended ({total_bytes} bytes of audio) to {self.peer_name}")
