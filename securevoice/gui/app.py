@@ -20,6 +20,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from securevoice import audio_io
 from securevoice.attacks import bruteforce, passive as passive_mod
+from securevoice.attacks import real_wifi
 from securevoice.config import (
     CAPTURE_DIR, CHUNK_MS, MAX_MESSAGE_SECONDS, MODE_HARDENED, MODE_INSECURE, PORT, RECEIVED_DIR,
     SENT_DIR, WIFI_PASSWORD,
@@ -625,6 +626,54 @@ class SecureVoiceApp(tk.Tk):
                   foreground=GREY, wraplength=820, justify="left").grid(
             row=10, column=0, columnspan=4, sticky="w", pady=(0, 4))
 
+        # -- Real WPA attack (Linux + aircrack-ng; needs a monitor-mode adapter)
+        real_row0 = ttk.Frame(step0)
+        real_row0.grid(row=11, column=0, columnspan=4, sticky="w", pady=(12, 2))
+        ttk.Label(real_row0, text="REAL WPA handshake attack (Linux/Kali + aircrack-ng required):",
+                  foreground=self.accent, font=("Segoe UI", 9, "bold")).pack(side="left")
+
+        real_row1 = ttk.Frame(step0)
+        real_row1.grid(row=12, column=0, columnspan=4, sticky="w", pady=(2, 2))
+        ttk.Label(real_row1, text="Wi-Fi iface:").pack(side="left")
+        self.wifi_iface_var = tk.StringVar(value="wlan0")
+        ttk.Entry(real_row1, textvariable=self.wifi_iface_var, width=10).pack(side="left", padx=(4, 10))
+        self.wifi_scan_btn = ttk.Button(real_row1, text="\U0001F50D Scan networks",
+                                         command=self._run_wifi_scan)
+        self.wifi_scan_btn.pack(side="left", padx=(0, 10))
+        self.wifi_target_var = tk.StringVar()
+        self.wifi_target_combo = ttk.Combobox(real_row1, textvariable=self.wifi_target_var,
+                                               state="disabled", width=46)
+        self.wifi_target_combo.pack(side="left")
+
+        real_row2 = ttk.Frame(step0)
+        real_row2.grid(row=13, column=0, columnspan=4, sticky="w", pady=(2, 2))
+        ttk.Label(real_row2, text="Wordlist:").pack(side="left")
+        self.wifi_wordlist_var = tk.StringVar(value="/usr/share/wordlists/rockyou.txt")
+        ttk.Entry(real_row2, textvariable=self.wifi_wordlist_var, width=38).pack(side="left", padx=(4, 6))
+        ttk.Button(real_row2, text="Browse …",
+                   command=self._browse_wifi_wordlist).pack(side="left", padx=(0, 10))
+        self.wifi_capture_btn = ttk.Button(real_row2, text="\U0001F3D3 Capture handshake",
+                                            command=self._start_real_capture)
+        self.wifi_capture_btn.pack(side="left", padx=(0, 10))
+        self.wifi_crackreal_btn = ttk.Button(real_row2, text="\U0001F511 Crack handshake",
+                                              command=self._run_real_crack)
+        self.wifi_crackreal_btn.pack(side="left", padx=(0, 10))
+        self.wifi_crackreal_btn.state(["disabled"])
+
+        real_row3 = ttk.Frame(step0)
+        real_row3.grid(row=14, column=0, columnspan=4, sticky="w", pady=(4, 2))
+        self.wifi_deauth_btn = ttk.Button(real_row3, text="\U0001F4A5  Disrupt network (deauth clients)",
+                                           command=self._run_wifi_deauth)
+        self.wifi_deauth_btn.pack(side="left", padx=(0, 10))
+        ttk.Label(real_row3, text="knocks clients off the target so they reconnect and a fresh "
+                                   "handshake gets captured", foreground=GREY).pack(side="left")
+
+        self.wifi_real_status_var = tk.StringVar(
+            value="real attack: not started (needs Linux + monitor-mode adapter)")
+        tk.Label(step0, textvariable=self.wifi_real_status_var, font=("Consolas", 9),
+                 bg=PANEL_BG, fg=GREY, wraplength=820, justify="left").grid(
+            row=15, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
         self.wifi_discover_btn = ttk.Button(step0, text="\U0001F4E1  Discover devices on network",
                                              command=self._run_discovery)
         self.wifi_discover_btn.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
@@ -1121,6 +1170,145 @@ class SecureVoiceApp(tk.Tk):
         self.mitm_upstream_port_var.set(port)
         self._unlock_relay_settings(True)
         self.log("INFO", f"selected discovered peer {choice} -> filled in as the real receiver IP/port")
+
+    # -- Real Wi-Fi attack (Step 0, Linux only) -----------------------------
+    def _real_wifi_event(self, msg: str) -> None:
+        self.log("INFO", f"[real-wifi] {msg}")
+        self.after(0, lambda: self.wifi_real_status_var.set(msg))
+
+    def _browse_wifi_wordlist(self) -> None:
+        path = filedialog.askopenfilename(title="Choose wordlist")
+        if path:
+            self.wifi_wordlist_var.set(path)
+
+    def _run_wifi_scan(self) -> None:
+        iface = self.wifi_iface_var.get().strip()
+        self.wifi_scan_btn.state(["disabled"])
+        self.wifi_real_status_var.set(f"scanning with {iface} ... (needs sudo, ~12s)")
+
+        def _run():
+            try:
+                mon = real_wifi.start_monitor(iface)
+                self._real_wifi_event(f"monitor mode: {mon}")
+                aps = real_wifi.scan_networks(mon, seconds=12)
+                real_wifi.stop_monitor(mon)
+                self.after(0, self._on_wifi_scan_done, aps)
+            except Exception as e:
+                self.log("ERROR", f"[real-wifi] scan failed: {e}")
+                self.after(0, lambda: self._on_wifi_scan_done([]))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_wifi_scan_done(self, aps) -> None:
+        self.wifi_scan_btn.state(["!disabled"])
+        values = [a.label() for a in aps]
+        self.wifi_target_combo.configure(values=values, state="readonly" if values else "disabled")
+        self._wifi_aps = dict(zip(values, aps))
+        if not values:
+            self.wifi_real_status_var.set("no networks found -- check the adapter / sudo permissions")
+        else:
+            self.wifi_real_status_var.set(
+                f"found {len(values)} networks -- pick the target (your own demo hotspot!)")
+
+    def _get_selected_ap(self):
+        label = self.wifi_target_var.get()
+        return getattr(self, "_wifi_aps", {}).get(label)
+
+    def _start_real_capture(self) -> None:
+        ap = self._get_selected_ap()
+        if ap is None:
+            messagebox.showinfo("No target", "Scan networks and pick a target first.")
+            return
+        if not messagebox.askyesno(
+                "Confirm target",
+                f"Capture a WPA handshake from this network?\n\n{ap.label()}\n\n"
+                "Only continue if this is your own network / one you are "
+                "explicitly authorized to test."):
+            return
+        self.wifi_capture_btn.state(["disabled"])
+        self._real_wifi_stop = threading.Event()
+
+        def _run():
+            try:
+                mon = real_wifi.start_monitor(self.wifi_iface_var.get().strip())
+                cap = real_wifi.capture_handshake(mon, ap.bssid, ap.channel, ap.essid,
+                                                   on_event=self._real_wifi_event)
+                real_wifi.stop_monitor(mon)
+                self.after(0, self._on_real_capture_done, cap, ap)
+            except Exception as e:
+                self.log("ERROR", f"[real-wifi] capture failed: {e}")
+                self.after(0, lambda: self.wifi_real_status_var.set(f"capture failed: {e}"))
+                self.after(0, lambda: self.wifi_capture_btn.state(["!disabled"]))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_real_capture_done(self, cap_path, ap) -> None:
+        self.wifi_capture_btn.state(["!disabled"])
+        if not cap_path:
+            self.wifi_real_status_var.set(
+                "no handshake captured -- press 'Disrupt network (deauth)' while a client "
+                "is connected, then capture again")
+            return
+        self._wifi_capture_path = cap_path
+        self._wifi_capture_bssid = ap.bssid
+        self.wifi_real_status_var.set(
+            f"handshake saved: {cap_path} -- choose a wordlist and press Crack")
+        self.log("INFO", f"[real-wifi] handshake for {ap.essid} ({ap.bssid}) -> {cap_path}")
+        self.wifi_crackreal_btn.state(["!disabled"])
+
+    def _run_real_crack(self) -> None:
+        cap_path = getattr(self, "_wifi_capture_path", None)
+        if not cap_path:
+            messagebox.showinfo("No capture", "Capture a handshake first.")
+            return
+        wordlist = self.wifi_wordlist_var.get().strip()
+        self.wifi_crackreal_btn.state(["disabled"])
+        self._real_wifi_stop = threading.Event()
+
+        def _run():
+            result = real_wifi.crack_handshake(cap_path, self._wifi_capture_bssid, wordlist,
+                                                on_event=self._real_wifi_event,
+                                                stop_event=self._real_wifi_stop)
+            self.after(0, self._on_real_crack_done, result)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_real_crack_done(self, result) -> None:
+        self.wifi_crackreal_btn.state(["!disabled"])
+        if result.found:
+            self._network_joined = True
+            self._unlock_relay_settings(True)
+            self.wifi_discover_btn.state(["!disabled"])
+            self.wifi_real_status_var.set(
+                f"✓ WPA password cracked: {result.password!r}  ({result.seconds:.1f}s)")
+            self.log("INFO", f"[real-wifi] cracked the WPA password in {result.seconds:.1f}s "
+                             f"-- relay settings unlocked")
+        else:
+            self.wifi_real_status_var.set(f"crack failed/stopped: {result.detail[:400]}")
+
+    def _run_wifi_deauth(self) -> None:
+        ap = self._get_selected_ap()
+        if ap is None:
+            messagebox.showinfo("No target", "Scan and pick a target first.")
+            return
+        if not messagebox.askyesno("Disrupt network",
+                f"Send deauth frames to clients of:\n\n{ap.label()}\n\n"
+                "They will be forced to reconnect. Only do this on your own demo network."):
+            return
+
+        def _run():
+            try:
+                mon = real_wifi.start_monitor(self.wifi_iface_var.get().strip())
+                ok = real_wifi.deauth_clients(mon, ap.bssid, count=5, on_event=self._real_wifi_event)
+                real_wifi.stop_monitor(mon)
+                self.after(0, lambda: self.wifi_real_status_var.set(
+                    "deauth sent -- clients are reconnecting; press 'Capture handshake' NOW"
+                    if ok else "deauth failed (packet injection blocked?)"))
+            except Exception as e:
+                self.log("ERROR", f"[real-wifi] deauth failed: {e}")
+                self.after(0, lambda: self.wifi_real_status_var.set(f"deauth failed: {e}"))
+
+        threading.Thread(target=_run, daemon=True).start()
 
     # -- Offline cryptanalysis: decrypt & play a passive capture (requirement 4)
     def _update_decrypt_play_hint(self) -> None:

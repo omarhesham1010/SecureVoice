@@ -51,6 +51,7 @@ run_sender.py / .bat       \  double-click one of these three on each laptop
 run_receiver.py / .bat      >
 run_mitm.py / .bat         /
 setup.bat                  one-time environment setup (Windows)
+setup_linux.sh              one-time environment setup (Linux/Kali, only needed for the REAL Wi-Fi attack laptop)
 requirements.txt           pycryptodome, sounddevice, numpy
 ```
 
