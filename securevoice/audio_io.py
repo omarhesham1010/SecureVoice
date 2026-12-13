@@ -291,7 +291,26 @@ class LiveSpeakerStreamer:
             except queue.Full:
                 pass
 
-    def stop(self) -> None:
+    def stop(self, wait_for_drain: bool = True, max_wait: float = 2.0) -> None:
+        """Stops playback. By default waits for whatever is still queued
+        to actually reach the speaker first -- without this, a short
+        message/call that just ended (its last chunks queued only
+        milliseconds before this is called) got silenced before a single
+        sample ever played: sounddevice's very first output callback can
+        take tens of ms to fire, and a batch of chunks delivered faster
+        than that -- e.g. forwarded back-to-back through the active MITM
+        relay with none of a real mic's natural pacing between them --
+        used to all sit in the queue and then get discarded here, unheard.
+        Pass wait_for_drain=False for an immediate hard stop (e.g. the app
+        closing)."""
+        if self._stream is not None and wait_for_drain:
+            deadline = time.time() + max_wait
+            while not self._queue.empty() and time.time() < deadline:
+                time.sleep(0.02)
+            # the callback may have just pulled the last chunk off the
+            # queue but not finished handing it to the audio device yet --
+            # give it one more block's worth of time to actually render.
+            time.sleep(_BLOCK_SAMPLES / SAMPLE_RATE + 0.05)
         if self._stream is not None:
             try:
                 self._stream.stop()

@@ -70,6 +70,56 @@ class TestLiveSpeakerStreamer(unittest.TestCase):
         speaker.stop()  # must return promptly, not hang
 
 
+class TestLiveSpeakerStreamerDrainsBeforeClosing(unittest.TestCase):
+    """Regression test: a burst of chunks arriving back-to-back (e.g. a
+    short voice message relayed through the active MITM with none of a
+    real mic's pacing) used to get silenced outright -- stop() closed the
+    output stream the instant the message's END arrived, before the audio
+    callback had a real chance to consume anything still queued. stop()
+    must now wait for the queue to drain (bounded by max_wait) before
+    tearing the stream down, and still return immediately when the caller
+    explicitly opts out via wait_for_drain=False."""
+
+    def test_stop_waits_for_queue_to_drain_by_default(self):
+        from unittest.mock import MagicMock
+
+        speaker = audio_io.LiveSpeakerStreamer()
+        speaker._stream = MagicMock()
+        for _ in range(5):
+            speaker._queue.put_nowait(b"\x00\x00" * 100)
+
+        def _drain_like_a_real_callback():
+            while True:
+                try:
+                    speaker._queue.get_nowait()
+                except queue.Empty:
+                    return
+                time.sleep(0.04)
+
+        threading.Thread(target=_drain_like_a_real_callback, daemon=True).start()
+
+        start = time.perf_counter()
+        speaker.stop()
+        elapsed = time.perf_counter() - start
+
+        self.assertGreater(elapsed, 0.1, "stop() returned before the queue had a chance to drain")
+        self.assertTrue(speaker._queue.empty())
+
+    def test_stop_with_wait_for_drain_false_returns_immediately(self):
+        from unittest.mock import MagicMock
+
+        speaker = audio_io.LiveSpeakerStreamer()
+        speaker._stream = MagicMock()
+        for _ in range(5):
+            speaker._queue.put_nowait(b"\x00\x00" * 100)
+
+        start = time.perf_counter()
+        speaker.stop(wait_for_drain=False)
+        elapsed = time.perf_counter() - start
+
+        self.assertLess(elapsed, 0.05)
+
+
 class TestVoiceMessageModeRegression(unittest.TestCase):
     """Confirms the pre-existing send_message/start_receiving(on_message_pcm)
     path still works completely unchanged after the live-call edits."""
