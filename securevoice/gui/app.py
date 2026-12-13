@@ -647,11 +647,10 @@ class SecureVoiceApp(tk.Tk):
 
         real_row2 = ttk.Frame(step0)
         real_row2.grid(row=13, column=0, columnspan=4, sticky="w", pady=(2, 2))
-        ttk.Label(real_row2, text="Wordlist:").pack(side="left")
-        self.wifi_wordlist_var = tk.StringVar(value="/usr/share/wordlists/rockyou.txt")
-        ttk.Entry(real_row2, textvariable=self.wifi_wordlist_var, width=38).pack(side="left", padx=(4, 6))
-        ttk.Button(real_row2, text="Browse …",
-                   command=self._browse_wifi_wordlist).pack(side="left", padx=(0, 10))
+        ttk.Label(real_row2, text="Candidates:").pack(side="left")
+        self.wifi_tier_var = tk.StringVar(value=real_wifi.TIER_PRIORITY)
+        ttk.Combobox(real_row2, textvariable=self.wifi_tier_var, values=list(real_wifi.WIFI_TIERS),
+                     state="readonly", width=44).pack(side="left", padx=(4, 10))
         self.wifi_capture_btn = ttk.Button(real_row2, text="\U0001F3D3 Capture handshake",
                                             command=self._start_real_capture)
         self.wifi_capture_btn.pack(side="left", padx=(0, 10))
@@ -1176,22 +1175,35 @@ class SecureVoiceApp(tk.Tk):
         self.log("INFO", f"[real-wifi] {msg}")
         self.after(0, lambda: self.wifi_real_status_var.set(msg))
 
-    def _browse_wifi_wordlist(self) -> None:
-        path = filedialog.askopenfilename(title="Choose wordlist")
-        if path:
-            self.wifi_wordlist_var.set(path)
+    def _ensure_wifi_monitor(self) -> str:
+        """Bug fix: Scan/Capture/Deauth each used to call start_monitor()
+        and then stop_monitor() around their OWN operation independently.
+        The documented demo flow has you click Disrupt WHILE Capture
+        handshake is still running in its own background thread -- so
+        Deauth's stop_monitor() tore the shared monitor interface down out
+        from under the still-running capture (and Deauth's own
+        start_monitor(), via 'airmon-ng check kill', could kill the
+        in-progress capture process outright before even sending a single
+        deauth frame). That's why Disrupt failed every time, and Capture/
+        Scan started failing right after it was used. Now there is exactly
+        ONE monitor-mode interface for the whole attack session: started
+        lazily on first use, cached, reused by all three operations, and
+        never torn down between them (only on app close, see _on_close)."""
+        mon = getattr(self, "_wifi_mon_iface", None)
+        if mon is None:
+            mon = real_wifi.start_monitor(self.wifi_iface_var.get().strip())
+            self._wifi_mon_iface = mon
+            self._real_wifi_event(f"monitor mode: {mon}")
+        return mon
 
     def _run_wifi_scan(self) -> None:
-        iface = self.wifi_iface_var.get().strip()
         self.wifi_scan_btn.state(["disabled"])
-        self.wifi_real_status_var.set(f"scanning with {iface} ... (needs sudo, ~12s)")
+        self.wifi_real_status_var.set("scanning ... (needs sudo, ~12s)")
 
         def _run():
             try:
-                mon = real_wifi.start_monitor(iface)
-                self._real_wifi_event(f"monitor mode: {mon}")
+                mon = self._ensure_wifi_monitor()
                 aps = real_wifi.scan_networks(mon, seconds=12)
-                real_wifi.stop_monitor(mon)
                 self.after(0, self._on_wifi_scan_done, aps)
             except Exception as e:
                 self.log("ERROR", f"[real-wifi] scan failed: {e}")
@@ -1230,10 +1242,9 @@ class SecureVoiceApp(tk.Tk):
 
         def _run():
             try:
-                mon = real_wifi.start_monitor(self.wifi_iface_var.get().strip())
+                mon = self._ensure_wifi_monitor()
                 cap = real_wifi.capture_handshake(mon, ap.bssid, ap.channel, ap.essid,
                                                    on_event=self._real_wifi_event)
-                real_wifi.stop_monitor(mon)
                 self.after(0, self._on_real_capture_done, cap, ap)
             except Exception as e:
                 self.log("ERROR", f"[real-wifi] capture failed: {e}")
@@ -1261,14 +1272,14 @@ class SecureVoiceApp(tk.Tk):
         if not cap_path:
             messagebox.showinfo("No capture", "Capture a handshake first.")
             return
-        wordlist = self.wifi_wordlist_var.get().strip()
+        tier = self.wifi_tier_var.get()
         self.wifi_crackreal_btn.state(["disabled"])
         self._real_wifi_stop = threading.Event()
 
         def _run():
-            result = real_wifi.crack_handshake(cap_path, self._wifi_capture_bssid, wordlist,
-                                                on_event=self._real_wifi_event,
-                                                stop_event=self._real_wifi_stop)
+            result = real_wifi.crack_handshake_with_generator(
+                cap_path, self._wifi_capture_bssid, tier=tier,
+                on_event=self._real_wifi_event, stop_event=self._real_wifi_stop)
             self.after(0, self._on_real_crack_done, result)
 
         threading.Thread(target=_run, daemon=True).start()
@@ -1298,9 +1309,8 @@ class SecureVoiceApp(tk.Tk):
 
         def _run():
             try:
-                mon = real_wifi.start_monitor(self.wifi_iface_var.get().strip())
+                mon = self._ensure_wifi_monitor()
                 ok = real_wifi.deauth_clients(mon, ap.bssid, count=5, on_event=self._real_wifi_event)
-                real_wifi.stop_monitor(mon)
                 self.after(0, lambda: self.wifi_real_status_var.set(
                     "deauth sent -- clients are reconnecting; press 'Capture handshake' NOW"
                     if ok else "deauth failed (packet injection blocked?)"))
@@ -2584,6 +2594,12 @@ class SecureVoiceApp(tk.Tk):
         try:
             if self.relay is not None:
                 (self.relay.close if hasattr(self.relay, "close") else self.relay.stop)()
+        except Exception:
+            pass
+        try:
+            mon = getattr(self, "_wifi_mon_iface", None)
+            if mon is not None:
+                real_wifi.stop_monitor(mon)
         except Exception:
             pass
         self.destroy()
