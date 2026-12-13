@@ -708,14 +708,28 @@ class SecureVoiceApp(tk.Tk):
                   foreground=GREY, wraplength=760, justify="left").grid(
             row=6, column=0, columnspan=4, sticky="w", pady=(0, 2))
 
+        self.noise_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.transparent_opts,
+                         text="\U0001F4A5  Active attack (proof-of-impact): inject noise -- replace every Nth "
+                              "chunk's WHOLE ciphertext with random bytes, N =",
+                         variable=self.noise_var).grid(row=7, column=0, sticky="w", pady=2)
+        self.noise_n_var = tk.StringVar(value="3")
+        ttk.Entry(self.transparent_opts, textvariable=self.noise_n_var, width=4).grid(row=7, column=1, sticky="w")
+        ttk.Label(self.transparent_opts,
+                  text="(unlike the single-bit tamper above, this turns real audio into real static -- "
+                       "tangible proof that a 'merely passive' listener is already positioned to sabotage "
+                       "the call outright, not just read it)",
+                  foreground=GREY, wraplength=760, justify="left").grid(
+            row=8, column=0, columnspan=4, sticky="w", pady=(0, 2))
+
         ttk.Label(self.transparent_opts,
                   text="Captured messages & live calls -- same chat view as the Sender/Receiver windows, "
                        "so the MITM operator sees both sides of the conversation exactly like either real "
                        "peer would (just one-way: nothing is ever sent back from here):",
                   foreground=GREY, wraplength=760, justify="left").grid(
-            row=7, column=0, columnspan=4, sticky="w", pady=(10, 2))
+            row=9, column=0, columnspan=4, sticky="w", pady=(10, 2))
         passive_list_row = ttk.Frame(self.transparent_opts)
-        passive_list_row.grid(row=8, column=0, columnspan=4, sticky="we")
+        passive_list_row.grid(row=10, column=0, columnspan=4, sticky="we")
         passive_chat_outer = tk.Frame(passive_list_row, bg=PANEL_BG)
         passive_chat_outer.pack(side="left", fill="both", expand=True)
         self.passive_chat_canvas = tk.Canvas(passive_chat_outer, background=PANEL_BG, highlightthickness=0, height=220)
@@ -891,7 +905,7 @@ class SecureVoiceApp(tk.Tk):
 
         for var in (self.capture_var, self.listen_live_var, self.tamper_var, self.tamper_n_var,
                     self.replay_var, self.replay_delay_var, self.drop_var, self.drop_n_var,
-                    self.substitute_var):
+                    self.noise_var, self.noise_n_var, self.substitute_var):
             var.trace_add("write", _safe_sync)
 
         tools = self._collapsible(self.mitm_tab, "Offline cryptanalysis tools", padding=10, start_open=False)
@@ -1171,6 +1185,7 @@ class SecureVoiceApp(tk.Tk):
             r.replay_last_message = self.replay_var.get()
             r.replay_delay = float(self.replay_delay_var.get())
             r.drop_every_nth = int(self.drop_n_var.get()) if self.drop_var.get() else 0
+            r.inject_noise_every_nth = int(self.noise_n_var.get()) if self.noise_var.get() else 0
         if hasattr(r, "substitute_path"):    # ActiveKeySubRelay
             r.hold_mode = self.hold_mode_var.get() == "hold"
             # Never clobber a one-shot substitution a choice (a)/(b)/(c)
@@ -1837,7 +1852,8 @@ class SecureVoiceApp(tk.Tk):
             if hasattr(r, "chunks_relayed"):
                 self.mitm_stats_var.set(
                     f"chunks relayed: {r.chunks_relayed}   |   tampered: {r.tampered_count}   |   "
-                    f"replayed: {r.replayed_count}   |   dropped (DoS): {r.dropped_count}")
+                    f"replayed: {r.replayed_count}   |   dropped (DoS): {r.dropped_count}   |   "
+                    f"noise-injected: {r.noise_injected_count}")
             else:
                 self.mitm_stats_var.set(f"messages fully decrypted and re-encrypted: {r.intercepted_count}"
                                          + (f"   |   last heard: {r.last_label}" if r.last_label else ""))

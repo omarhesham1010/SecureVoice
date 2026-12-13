@@ -34,6 +34,17 @@ file becomes the evidence for the "Results" section of the paper:
                         attack category, alongside masquerade/replay/
                         modification, which the other three hooks already
                         cover).
+  inject_noise_every_nth -- replaces the ENTIRE ciphertext of every Nth CHUNK
+                        with random bytes of the same length (not just one
+                        flipped bit, like tamper_every_nth) before forwarding
+                        it, so the chunk decrypts -- when it decrypts at all
+                        -- into audible static/garbage rather than a mostly-
+                        unnoticeable click. This is the demo's proof-of-
+                        impact hook for the professor: a relay that only
+                        set out to passively listen is already sitting
+                        on the wire with write access to every message, so
+                        it can blast a real call into noise at will, with
+                        nothing about being "merely passive" stopping it.
   listen_live         -- plays the plaintext through THIS laptop's speakers
                         AS IT FLOWS PAST, in real time, in addition to still
                         relaying the untouched ciphertext onward. Only ever
@@ -58,7 +69,7 @@ import threading
 import time
 
 from Crypto.Cipher import AES, DES
-from Crypto.Util.Padding import unpad
+from Crypto.Util.Padding import pad, unpad
 
 from securevoice.attacks.bruteforce import brute_force_weak_pin
 from securevoice.audio_io import save_wav
@@ -85,6 +96,7 @@ class TransparentRelay:
         self.replay_last_message = False
         self.replay_delay = 3.0
         self.drop_every_nth = 0            # 0 = off; e.g. 4 = silently drop every 4th chunk (DoS)
+        self.inject_noise_every_nth = 0    # 0 = off; e.g. 3 = replace every 3rd chunk's ciphertext with noise
         self.listen_live = False           # live decrypt+play while relaying (insecure mode only)
 
         self.connected = False             # both real peers linked through this relay
@@ -92,6 +104,7 @@ class TransparentRelay:
         self.tampered_count = 0
         self.replayed_count = 0
         self.dropped_count = 0
+        self.noise_injected_count = 0
 
         self._capture_path = os.path.join(CAPTURE_DIR, f"relay_capture_{time.strftime('%Y%m%d_%H%M%S')}.jsonl")
         self._capture_file = None
@@ -191,6 +204,9 @@ class TransparentRelay:
                 if self.tamper_every_nth and self._chunk_counts[direction] % self.tamper_every_nth == 0:
                     msg = self._tamper(msg, direction)
                     self.tampered_count += 1
+                if self.inject_noise_every_nth and self._chunk_counts[direction] % self.inject_noise_every_nth == 0:
+                    msg = self._inject_noise(msg, direction)
+                    self.noise_injected_count += 1
 
             if msg["type"] == "END" and self.capture_passive and self._message_buffers[direction]:
                 self._finalize_captured_item(direction, list(self._message_buffers[direction]))
@@ -214,6 +230,63 @@ class TransparentRelay:
         msg = dict(msg)
         msg["ct"] = b64e(bytes(ct))
         self.on_event("WARNING", f"[{direction}] ACTIVE ATTACK: flipped one bit of seq={msg.get('seq')} ciphertext before forwarding")
+        return msg
+
+    def _inject_noise(self, msg: dict, direction: str) -> dict:
+        """Full-chunk noise injection -- the demo's proof-of-impact hook.
+        Unlike _tamper (one flipped bit, barely audible), this replaces the
+        WHOLE plaintext with random noise of the same length.
+
+        Naively swapping the ciphertext for random bytes sounds right but
+        isn't: both cipher layers use PKCS7 padding, so random bytes almost
+        never unpad cleanly and the receiver just raises and drops the
+        connection outright -- real, but a connection kill, not the
+        audible static this hook is named for. So whenever this relay
+        already has (or can recover) the real key material -- exactly the
+        same insecure-mode exposure listen_live/_finalize_captured_item
+        already rely on -- it decrypts, swaps in random-noise PCM of the
+        SAME length, and re-encrypts with those same keys, producing a
+        ciphertext the receiver decrypts into genuine garbled audio
+        instead of killing the call. Only when that key material truly
+        isn't available (hardened mode, or no chunk has exposed the
+        silence prefix yet) does it fall back to raw random bytes, which
+        is an honest cruder DoS (the call just dies) rather than a faked
+        'we hear noise' that this project's crypto can't actually produce
+        there."""
+        ct = b64d(msg["ct"])
+        msg = dict(msg)
+        aes_key = self._live_aes_key[direction]
+        des_key = self._live_des_key[direction]
+        if aes_key is not None and des_key is None:
+            try:
+                layer1_probe = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
+                result = brute_force_weak_pin(layer1_probe[:DES.block_size], _SILENCE_PREFIX)
+                if result.found:
+                    des_key = derive_weak_des_key(result.pin)
+                    self._live_des_key[direction] = des_key
+            except (ValueError, KeyError):
+                pass
+        if aes_key is not None and des_key is not None:
+            try:
+                layer1 = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
+                real_pcm_len = len(unpad(DES.new(des_key, DES.MODE_ECB).decrypt(layer1), DES.block_size))
+                noise_pcm = os.urandom(real_pcm_len)
+                noise_layer1 = DES.new(des_key, DES.MODE_ECB).encrypt(pad(noise_pcm, DES.block_size))
+                new_ct = AES.new(aes_key, AES.MODE_ECB).encrypt(pad(noise_layer1, AES.block_size))
+                msg["ct"] = b64e(new_ct)
+                self.on_event("WARNING", f"[{direction}] ACTIVE ATTACK (proof-of-impact): forged seq="
+                                          f"{msg.get('seq')} into {real_pcm_len} bytes of pure random noise, "
+                                          f"re-encrypted so it decrypts cleanly -- the receiver will play real "
+                                          f"static, not just drop the call")
+                return msg
+            except (ValueError, KeyError):
+                pass  # couldn't decrypt this specific chunk -- fall through to the honest cruder path below
+        msg["ct"] = b64e(os.urandom(len(ct)))
+        self.on_event("WARNING", f"[{direction}] ACTIVE ATTACK (proof-of-impact): no key material available "
+                                  f"to forge valid noise here (hardened mode, or key not yet exposed) -- "
+                                  f"replaced seq={msg.get('seq')}'s raw ciphertext instead, which will make "
+                                  f"the receiver's decrypt fail and the call drop: a cruder, but still real, "
+                                  f"denial of service")
         return msg
 
     def _replay_later(self, dst: socket.socket, direction: str, buffered_chunks: list) -> None:
