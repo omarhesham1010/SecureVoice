@@ -23,6 +23,23 @@ from securevoice.config import (
 
 LIVE_QUEUE_CHUNKS = 5
 
+# LiveSpeakerStreamer's own queue needs to be much bigger than the mic
+# capture queue above: a genuinely real-time, mic-paced call keeps
+# LIVE_QUEUE_CHUNKS (1s) nearly empty anyway, since chunks are consumed as
+# fast as they arrive -- but a BURST of chunks delivered back-to-back with
+# no real-time pacing (a discrete push-to-talk message, or any relay/MITM
+# hop that doesn't stream in real time) can hand over dozens of chunks
+# before the audio device's first output callback even fires. With only
+# LIVE_QUEUE_CHUNKS of headroom, push()'s drop-oldest-on-full policy
+# silently discarded everything except the last ~1 second -- so the
+# listener heard only the tail of the message/call, not silence (that was
+# the earlier bug) and not the whole thing either. Sized to comfortably
+# hold an entire max-length voice message without ever dropping a single
+# real chunk; a live call that somehow runs this far behind real time is
+# a genuinely degenerate case, where falling behind gracefully (instead of
+# growing memory without bound) is still the right tradeoff.
+SPEAKER_QUEUE_CHUNKS = (MAX_MESSAGE_SECONDS * 1000) // CHUNK_MS
+
 try:
     import sounddevice as sd
     _HAVE_AUDIO = True
@@ -252,7 +269,7 @@ class LiveSpeakerStreamer:
 
     def __init__(self):
         self._stream = None
-        self._queue: "queue.Queue[bytes]" = queue.Queue(maxsize=LIVE_QUEUE_CHUNKS)
+        self._queue: "queue.Queue[bytes]" = queue.Queue(maxsize=SPEAKER_QUEUE_CHUNKS)
 
     def start(self) -> None:
         if not have_audio_device():

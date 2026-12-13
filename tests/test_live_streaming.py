@@ -120,6 +120,43 @@ class TestLiveSpeakerStreamerDrainsBeforeClosing(unittest.TestCase):
         self.assertLess(elapsed, 0.05)
 
 
+class TestLiveSpeakerStreamerKeepsFullBurstNotJustTail(unittest.TestCase):
+    """Regression test: fixing the above (stop() closing the stream too
+    early) uncovered a second bug -- LiveSpeakerStreamer's queue only held
+    LIVE_QUEUE_CHUNKS (5 = 1 second) chunks, and push() silently evicted
+    the OLDEST item whenever it was full. A burst larger than that (any
+    discrete voice message over ~1s, or a live call relayed through the
+    active MITM with none of a real mic's pacing) arrives faster than the
+    audio device's first output callback can drain it, so by the time
+    playback actually started only the last few chunks survived -- the
+    listener heard only the END of the message/call, never the start.
+    SPEAKER_QUEUE_CHUNKS must be large enough to hold a realistic burst
+    without dropping anything, while LiveMicStreamer's own (unrelated,
+    genuinely real-time) capture queue stays small."""
+
+    def test_a_burst_larger_than_the_old_cap_is_not_truncated(self):
+        speaker = audio_io.LiveSpeakerStreamer()
+        from unittest.mock import MagicMock
+        speaker._stream = MagicMock()
+
+        n_chunks = 30  # 6s of audio -- comfortably more than the old 5-chunk/1s cap
+        pushed = [os.urandom(CHUNK_BYTES) for _ in range(n_chunks)]
+        for chunk in pushed:
+            speaker.push(chunk)
+
+        self.assertEqual(speaker._queue.qsize(), n_chunks,
+                          "chunks were dropped from the front of the burst")
+        drained = []
+        while not speaker._queue.empty():
+            drained.append(speaker._queue.get_nowait())
+        self.assertEqual(drained, pushed, "surviving chunks are not the ones from the start of the burst")
+
+    def test_mic_capture_queue_is_unaffected(self):
+        mic = audio_io.LiveMicStreamer()
+        self.assertEqual(mic._queue.maxsize, audio_io.LIVE_QUEUE_CHUNKS)
+        self.assertEqual(audio_io.LIVE_QUEUE_CHUNKS, 5)
+
+
 class TestVoiceMessageModeRegression(unittest.TestCase):
     """Confirms the pre-existing send_message/start_receiving(on_message_pcm)
     path still works completely unchanged after the live-call edits."""
