@@ -603,12 +603,27 @@ class SecureVoiceApp(tk.Tk):
                  bg=PANEL_BG, fg=GREY).grid(row=6, column=0, columnspan=4, sticky="w")
         ttk.Label(step0, text="Real cracking tools (hashcat/John) don't brute-force literal multi-million-"
                                "line files either -- they keep the base wordlist small and apply fast "
-                               "mutation rules (case, leet-speak, digit/year/symbol suffixes, two-word "
-                               "compounds) to it. This button does the same, tuned to the same ~3-million-"
-                               "candidate order of magnitude from ~550 base words, split across every CPU "
-                               "core -- full scan of all ~3M in a few seconds.",
+                               "mutation rules (case, leet-speak, digit/year/symbol suffixes, two-word and "
+                               "name-pair compounds, e.g. \"AliHamed\") to it. This button does the same, "
+                               "with MSA/CS401-specific terms and every name-pair combination tried FIRST -- "
+                               "full scan of the low tens of millions of derived candidates in a few seconds.",
                   foreground=GREY, wraplength=820, justify="left").grid(
             row=7, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        self.wifi_dict_extended_btn = ttk.Button(
+            step0, text="\U0001F9E9  Run extended search (John-the-Ripper scale, may take minutes)",
+            command=self._run_extended_dictionary_bruteforce)
+        self.wifi_dict_extended_btn.grid(row=8, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
+        self.wifi_dict_extended_status_var = tk.StringVar(value="")
+        tk.Label(step0, textvariable=self.wifi_dict_extended_status_var, font=("Consolas", 9),
+                 bg=PANEL_BG, fg=GREY).grid(row=9, column=0, columnspan=4, sticky="w")
+        ttk.Label(step0, text="If the fast scan above doesn't find it: scales the SAME rule-based approach "
+                               "toward billions of candidates, streamed (never held fully in memory) -- the "
+                               "honest alternative to a true exhaustive ASCII search, which for an 8-10 "
+                               "character password would take centuries even on a fast machine (95^8 ≈ "
+                               "6.6 quadrillion combinations). Runs in the background; Stop above cancels it too.",
+                  foreground=GREY, wraplength=820, justify="left").grid(
+            row=10, column=0, columnspan=4, sticky="w", pady=(0, 4))
 
         self.wifi_discover_btn = ttk.Button(step0, text="\U0001F4E1  Discover devices on network",
                                              command=self._run_discovery)
@@ -992,7 +1007,7 @@ class SecureVoiceApp(tk.Tk):
         self.wifi_dict_btn.state(["disabled"])
         self.wifi_dict_stop_btn.state(["!disabled"])
         self.wifi_dict_progress.configure(value=0, maximum=100)
-        self.wifi_dict_status_var.set("expanding wordlist (~3M candidates) ...")
+        self.wifi_dict_status_var.set("expanding wordlist (low tens of millions of candidates) ...")
         self._dict_stop_event = threading.Event()
 
         def _on_progress(attempts, elapsed, total):
@@ -1015,6 +1030,45 @@ class SecureVoiceApp(tk.Tk):
         if getattr(self, "_dict_stop_event", None) is not None:
             self._dict_stop_event.set()
             self.wifi_dict_status_var.set("stopping ...")
+            self.wifi_dict_extended_status_var.set("stopping ...")
+
+    def _run_extended_dictionary_bruteforce(self) -> None:
+        target = self.wifi_dict_target_var.get()
+        self.wifi_dict_extended_btn.state(["disabled"])
+        self.wifi_dict_stop_btn.state(["!disabled"])
+        self.wifi_dict_extended_status_var.set("starting extended search (this can take several minutes) ...")
+        self._dict_stop_event = threading.Event()
+
+        def _on_progress(attempts, elapsed, estimated_total):
+            self.after(0, lambda: self.wifi_dict_extended_status_var.set(
+                f"trying ... {attempts:,}/~{estimated_total:,} candidates, {elapsed:.1f}s elapsed"))
+
+        def _run():
+            from securevoice.attacks.dictionary_bruteforce import run_extended_search
+            result = run_extended_search(target, on_progress=_on_progress, stop_event=self._dict_stop_event)
+            self.after(0, lambda: self._on_extended_dictionary_bruteforce_done(result))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_extended_dictionary_bruteforce_done(self, result) -> None:
+        self.wifi_dict_extended_btn.state(["!disabled"])
+        self.wifi_dict_stop_btn.state(["disabled"])
+        if not result.found:
+            self.wifi_dict_extended_status_var.set(
+                f"extended search did not find it ({result.attempts:,}/~{result.candidates_total:,} "
+                f"candidates tried, {result.seconds:.1f}s) -- not in the extended rule set, or stopped")
+            self.log("WARNING", f"extended search failed/stopped after {result.attempts:,} candidates "
+                                 f"in {result.seconds:.1f}s")
+            return
+        self._network_joined = True
+        note = " (case-insensitive match)" if result.case_insensitive_only else ""
+        self.wifi_dict_extended_status_var.set(
+            f"✓ password found: {result.password!r}{note}  "
+            f"({result.attempts:,} candidates, {result.seconds:.1f}s, {result.attempts_per_second:,.0f}/sec)")
+        self.log("INFO", f"Found the network password via extended search: "
+                         f"{result.password!r}{note} in {result.seconds:.1f}s "
+                         f"({result.attempts_per_second:,.0f} candidates/sec)")
+        self.wifi_discover_btn.state(["!disabled"])
 
     def _on_dictionary_bruteforce_done(self, result) -> None:
         self.wifi_dict_btn.state(["!disabled"])
