@@ -708,21 +708,49 @@ class SecureVoiceApp(tk.Tk):
                   foreground=GREY, wraplength=760, justify="left").grid(
             row=6, column=0, columnspan=4, sticky="w", pady=(0, 2))
 
-        ttk.Label(self.transparent_opts, text="Captured messages & live calls (play any one, any time):",
-                  foreground=GREY).grid(row=7, column=0, columnspan=4, sticky="w", pady=(10, 2))
+        ttk.Label(self.transparent_opts,
+                  text="Captured messages & live calls -- same chat view as the Sender/Receiver windows, "
+                       "so the MITM operator sees both sides of the conversation exactly like either real "
+                       "peer would (just one-way: nothing is ever sent back from here):",
+                  foreground=GREY, wraplength=760, justify="left").grid(
+            row=7, column=0, columnspan=4, sticky="w", pady=(10, 2))
         passive_list_row = ttk.Frame(self.transparent_opts)
         passive_list_row.grid(row=8, column=0, columnspan=4, sticky="we")
-        self.passive_items_list = tk.Listbox(passive_list_row, height=6, font=("Consolas", 9))
-        self.passive_items_list.pack(side="left", fill="x", expand=True)
+        passive_chat_outer = tk.Frame(passive_list_row, bg=PANEL_BG)
+        passive_chat_outer.pack(side="left", fill="both", expand=True)
+        self.passive_chat_canvas = tk.Canvas(passive_chat_outer, background=PANEL_BG, highlightthickness=0, height=220)
+        passive_chat_scroll = ttk.Scrollbar(passive_chat_outer, orient="vertical", command=self.passive_chat_canvas.yview)
+        self.passive_chat_canvas.configure(yscrollcommand=passive_chat_scroll.set)
+        passive_chat_scroll.pack(side="right", fill="y")
+        self.passive_chat_canvas.pack(side="left", fill="both", expand=True)
+        self.passive_chat_content = tk.Frame(self.passive_chat_canvas, bg=PANEL_BG)
+        # Split so the 400ms live-stats poll only ever has to touch the small
+        # "live" half -- rebuilding the "disk" half means re-reading and
+        # re-parsing every captures/*.jsonl file AND recreating a bubble
+        # widget per past item, which is what made the window freeze while
+        # a relay was running (see _refresh_passive_live_only).
+        self.passive_chat_live_frame = tk.Frame(self.passive_chat_content, bg=PANEL_BG)
+        self.passive_chat_live_frame.pack(fill="x")
+        self.passive_chat_disk_frame = tk.Frame(self.passive_chat_content, bg=PANEL_BG)
+        self.passive_chat_disk_frame.pack(fill="x")
+        self._passive_live_sig = None
+        self._passive_disk_sig = None
+        self._passive_chat_window = self.passive_chat_canvas.create_window(
+            0, 0, window=self.passive_chat_content, anchor="nw")
+        self.passive_chat_content.bind(
+            "<Configure>",
+            lambda _e: self.passive_chat_canvas.configure(scrollregion=self.passive_chat_canvas.bbox(self._passive_chat_window)))
+        self.passive_chat_canvas.bind(
+            "<Configure>", lambda e: self.passive_chat_canvas.itemconfigure(self._passive_chat_window, width=e.width))
+        self.passive_chat_canvas.bind("<MouseWheel>", self._scroll_chat_from_wheel)
         passive_btns = ttk.Frame(passive_list_row)
-        passive_btns.pack(side="left", padx=(8, 0))
-        ttk.Button(passive_btns, text="▶  Play", command=self._play_selected_passive_item).pack(fill="x", pady=(0, 4))
+        passive_btns.pack(side="left", padx=(8, 0), anchor="n")
         ttk.Button(passive_btns, text="Refresh", command=self._refresh_passive_items).pack(fill="x", pady=(0, 4))
         self.passive_include_disk_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(passive_btns, text="include past sessions\n(captures/*.jsonl)",
                          variable=self.passive_include_disk_var,
                          command=self._refresh_passive_items).pack(fill="x")
-        self._passive_item_rows: list[dict] = []   # parallel to passive_items_list rows
+        self._passive_item_rows: list[dict] = []   # kept for backward-compat lookups by index
 
         self.active_opts = self._collapsible(
             self.mitm_tab, "Active attack (key-substitution relay only)", padding=10)
@@ -765,19 +793,30 @@ class SecureVoiceApp(tk.Tk):
             row=4, column=0, columnspan=3, sticky="w")
 
         ttk.Label(self.active_opts,
-                  text="Intercepted messages (always fully decrypted here -- listen to the ORIGINAL, before "
-                       "or after decrypt, at your leisure, then pick what the receiver gets instead):",
-                  foreground=GREY).grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 2))
+                  text="Intercepted messages -- same chat view as the Sender/Receiver windows (always fully "
+                       "decrypted here): listen to the ORIGINAL, before or after decrypt, at your leisure, "
+                       "then pick what the receiver gets instead:",
+                  foreground=GREY, wraplength=760, justify="left").grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(10, 2))
         active_list_row = ttk.Frame(self.active_opts)
         active_list_row.grid(row=6, column=0, columnspan=3, sticky="we")
-        self.active_items_list = tk.Listbox(active_list_row, height=6, font=("Consolas", 9))
-        self.active_items_list.pack(side="left", fill="x", expand=True)
+        active_chat_outer = tk.Frame(active_list_row, bg=PANEL_BG)
+        active_chat_outer.pack(side="left", fill="both", expand=True)
+        self.active_chat_canvas = tk.Canvas(active_chat_outer, background=PANEL_BG, highlightthickness=0, height=220)
+        active_chat_scroll = ttk.Scrollbar(active_chat_outer, orient="vertical", command=self.active_chat_canvas.yview)
+        self.active_chat_canvas.configure(yscrollcommand=active_chat_scroll.set)
+        active_chat_scroll.pack(side="right", fill="y")
+        self.active_chat_canvas.pack(side="left", fill="both", expand=True)
+        self.active_chat_content = tk.Frame(self.active_chat_canvas, bg=PANEL_BG)
+        self._active_chat_window = self.active_chat_canvas.create_window(0, 0, window=self.active_chat_content, anchor="nw")
+        self.active_chat_content.bind(
+            "<Configure>",
+            lambda _e: self.active_chat_canvas.configure(scrollregion=self.active_chat_canvas.bbox(self._active_chat_window)))
+        self.active_chat_canvas.bind(
+            "<Configure>", lambda e: self.active_chat_canvas.itemconfigure(self._active_chat_window, width=e.width))
+        self.active_chat_canvas.bind("<MouseWheel>", self._scroll_chat_from_wheel)
         active_btns = ttk.Frame(active_list_row)
-        active_btns.pack(side="left", padx=(8, 0))
-        ttk.Button(active_btns, text="\U0001F507  Before decrypt",
-                   command=self._play_selected_active_item_before_decrypt).pack(fill="x", pady=(0, 4))
-        ttk.Button(active_btns, text="▶  After decrypt (original)",
-                   command=self._play_selected_active_item).pack(fill="x", pady=(0, 4))
+        active_btns.pack(side="left", padx=(8, 0), anchor="n")
         ttk.Button(active_btns, text="Refresh", command=self._refresh_active_items).pack(fill="x")
 
         sub_choice = ttk.Frame(self.active_opts)
@@ -1458,8 +1497,17 @@ class SecureVoiceApp(tk.Tk):
         self._live_recv_buf.clear()
 
     def _scroll_chat_from_wheel(self, event):
+        # bound per-canvas (call-tab conversation, MITM passive/active chat
+        # views), so event.widget is always the specific canvas under the
+        # cursor -- never hardcode one of them here. Returning "break" stops
+        # the event from also reaching the tab-level _scroll_tab_from_wheel
+        # binding on self (bound with add="+" at the root) -- without this,
+        # every wheel tick over a chat view scrolled BOTH this inner canvas
+        # AND the outer tab canvas at once, which is what made scrolling feel
+        # laggy/janky everywhere a chat view appears.
         delta = -1 if event.delta > 0 else 1
-        self.chat_canvas.yview_scroll(delta, "units")
+        event.widget.yview_scroll(delta, "units")
+        return "break"
 
     @staticmethod
     def _format_ts_from_filename(name: str) -> str:
@@ -1637,9 +1685,15 @@ class SecureVoiceApp(tk.Tk):
                     try:
                         self.relay.run()
                     except OSError as e:
-                        self.log("WARNING", f"relay crashed: {e} "
-                                             f"(very likely: this port is already in use by another role on this "
-                                             f"machine -- give each role a different port number)")
+                        # The relay now retries the outgoing connection to the
+                        # real receiver for 30s before giving up (see
+                        # ActiveKeySubRelay._connect_to_receiver_with_retry),
+                        # so by the time this fires the exception text already
+                        # says exactly what went wrong -- don't bolt a guessed
+                        # ("port already in use") reason onto it, that used to
+                        # send operators looking in the wrong place when the
+                        # real cause was "the Receiver wasn't listening yet".
+                        self.log("WARNING", f"relay crashed: {e}")
                         self.after(0, lambda: self.mitm_link_var.set(f"FAILED to start: {e}"))
                         self.after(0, lambda: self.mitm_start_btn.state(["!disabled"]))
                         self.after(0, lambda: self.mitm_stop_btn.state(["disabled"]))
@@ -1713,8 +1767,8 @@ class SecureVoiceApp(tk.Tk):
                                          + (f"   |   last heard: {r.last_label}" if r.last_label else ""))
         else:
             self.mitm_link_var.set("waiting for Sender to connect ...")
-        self._refresh_passive_items()
-        self._refresh_active_items()
+        self._refresh_passive_live_only()
+        self._refresh_active_items(force=False)
         self.after(400, self._poll_mitm_stats)
 
     def _play_last_intercepted(self):
@@ -1742,34 +1796,111 @@ class SecureVoiceApp(tk.Tk):
 
     # -- Browsable passive-capture list (ask #2) ------------------------------
 
-    def _refresh_passive_items(self) -> None:
-        self.passive_items_list.delete(0, "end")
-        self._passive_item_rows = []
+    def _live_passive_rows(self) -> list[dict]:
+        rows: list[dict] = []
         r = self.relay
         if r is not None and hasattr(r, "list_items") and hasattr(r, "tamper_every_nth"):
             for it in r.list_items():
-                self._passive_item_rows.append({"live": True, "id": it["id"]})
-                lock = "" if it["decryptable"] else it["reason"]
-                self.passive_items_list.insert(
-                    "end", f"[live] #{it['id']}  {it['dir']}  {it['n_chunks']} chunks  {lock}")
-        if self.passive_include_disk_var.get():
-            for fname in sorted((f for f in os.listdir(CAPTURE_DIR)
-                                  if f.startswith("relay_capture_") and f.endswith(".jsonl")), reverse=True):
-                fpath = os.path.join(CAPTURE_DIR, fname)
-                try:
-                    for i, it in enumerate(passive_mod.list_capture_items(fpath)):
-                        self._passive_item_rows.append({"live": False, "path": fpath, "index": i})
-                        lock = "" if it["decryptable"] else it["reason"]
-                        self.passive_items_list.insert(
-                            "end", f"[{fname}] {it['dir']}  {it['n_chunks']} chunks  {lock}")
-                except (OSError, ValueError, KeyError):
-                    continue
+                rows.append({"live": True, "id": it["id"], "dir": it["dir"],
+                             "n_chunks": it["n_chunks"], "decryptable": it["decryptable"],
+                             "reason": it["reason"], "source": "this session"})
+        return rows
 
-    def _play_selected_passive_item(self) -> None:
-        sel = self.passive_items_list.curselection()
-        if not sel:
+    def _disk_passive_rows(self) -> list[dict]:
+        rows: list[dict] = []
+        if not self.passive_include_disk_var.get():
+            return rows
+        for fname in sorted((f for f in os.listdir(CAPTURE_DIR)
+                              if f.startswith("relay_capture_") and f.endswith(".jsonl")), reverse=True):
+            fpath = os.path.join(CAPTURE_DIR, fname)
+            try:
+                for i, it in enumerate(passive_mod.list_capture_items(fpath)):
+                    rows.append({"live": False, "path": fpath, "index": i, "dir": it["dir"],
+                                 "n_chunks": it["n_chunks"], "decryptable": it["decryptable"],
+                                 "reason": it["reason"], "source": fname})
+            except (OSError, ValueError, KeyError):
+                continue
+        return rows
+
+    @staticmethod
+    def _passive_row_sig(row: dict) -> tuple:
+        return (row["live"], row.get("id"), row.get("path"), row.get("index"), row["decryptable"])
+
+    def _render_passive_rows(self, frame: tk.Frame, rows: list[dict], empty_text: str) -> None:
+        for child in frame.winfo_children():
+            child.destroy()
+        if not rows:
+            if empty_text:
+                tk.Label(frame, bg=PANEL_BG, fg=GREY, font=("Segoe UI", 9, "italic"),
+                          text=empty_text).pack(pady=16)
             return
-        row = self._passive_item_rows[sel[0]]
+        for row in rows:
+            self._add_passive_chat_bubble(frame, row)
+
+    def _refresh_passive_items(self) -> None:
+        """Full rebuild (both live + disk halves) -- only called from the
+        Refresh button, the 'include past sessions' checkbox, and once at
+        startup. The 400ms live-stats poll calls _refresh_passive_live_only
+        instead, which never touches the disk half at all."""
+        live_rows = self._live_passive_rows()
+        disk_rows = self._disk_passive_rows()
+        self._passive_item_rows = live_rows + disk_rows
+        self._render_passive_rows(self.passive_chat_live_frame, live_rows,
+                                   "" if disk_rows else "Nothing captured yet -- turn on 'Passive capture' "
+                                                         "above and relay a message.")
+        self._render_passive_rows(self.passive_chat_disk_frame, disk_rows, "")
+        self._passive_live_sig = tuple(self._passive_row_sig(r) for r in live_rows)
+        self._passive_disk_sig = tuple(self._passive_row_sig(r) for r in disk_rows)
+        self.after(60, lambda: self.passive_chat_canvas.yview_moveto(1.0))
+
+    def _refresh_passive_live_only(self) -> None:
+        """Cheap version for the 400ms poll: re-reads only the running
+        relay's own in-memory list_items() (no disk I/O at all) and skips
+        rebuilding the bubble widgets entirely when nothing actually
+        changed since the last tick -- this is what used to run a full
+        teardown/rebuild of every captured item (including re-parsing every
+        captures/*.jsonl file) up to twice a second, which is what caused
+        the window to freeze/stutter while a relay was running."""
+        live_rows = self._live_passive_rows()
+        sig = tuple(self._passive_row_sig(r) for r in live_rows)
+        if sig == self._passive_live_sig:
+            return
+        self._passive_live_sig = sig
+        self._render_passive_rows(self.passive_chat_live_frame, live_rows,
+                                   "" if self._passive_disk_sig else "Nothing captured yet -- turn on "
+                                                                      "'Passive capture' above and relay a message.")
+        self.after(60, lambda: self.passive_chat_canvas.yview_moveto(1.0))
+
+    def _add_passive_chat_bubble(self, frame: tk.Frame, row: dict) -> None:
+        """Renders one captured item in the exact same bubble style the
+        Sender/Receiver 'Conversation' view uses (_add_chat_bubble) -- the
+        MITM operator sees both directions of the real conversation laid
+        out like a normal chat, not a bare Listbox row. `frame` is either
+        passive_chat_live_frame or passive_chat_disk_frame, so the live
+        poll never has to touch (or re-render) the disk half."""
+        is_a2b = row["dir"] == "a2b"
+        bubble_bg = "#2B7A3D" if is_a2b else "#3A3F4B"
+        bubble_fg = "#E8F5E9" if is_a2b else "#E6E6E6"
+        who = "Sender → Receiver" if is_a2b else "Receiver → Sender"
+
+        out_row = tk.Frame(frame, bg=PANEL_BG)
+        out_row.pack(fill="x", pady=3, padx=4)
+        bubble = tk.Frame(out_row, bg=bubble_bg, padx=10, pady=6)
+        bubble.pack(side="right" if is_a2b else "left", anchor="e" if is_a2b else "w")
+
+        tk.Label(bubble, text=f"{who}  ·  {row['source']}", bg=bubble_bg, fg=bubble_fg,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        if row["decryptable"]:
+            tk.Label(bubble, text=f"\U0001F3A4  voice message ({row['n_chunks']} chunks)",
+                     bg=bubble_bg, fg=bubble_fg, font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 4))
+            tk.Button(bubble, text="▶ Play", command=lambda r=row: self._play_passive_row(r),
+                      bg=bubble_bg, fg=bubble_fg, activebackground=bubble_bg, activeforeground=bubble_fg,
+                      relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        else:
+            tk.Label(bubble, text=f"\U0001F512  {row['reason']}", bg=bubble_bg, fg=bubble_fg,
+                     font=("Segoe UI", 9, "italic"), wraplength=360, justify="left").pack(anchor="w", pady=(2, 0))
+
+    def _play_passive_row(self, row: dict) -> None:
         if row["live"]:
             r = self.relay
             if r is None or not r.play_item(row["id"]):
@@ -1791,31 +1922,73 @@ class SecureVoiceApp(tk.Tk):
 
     # -- Browsable intercepted-message list + per-message substitution (ask #3)
 
-    def _refresh_active_items(self) -> None:
-        self.active_items_list.delete(0, "end")
-        self._active_item_rows = []
+    def _refresh_active_items(self, *, force: bool = True) -> None:
+        """force=True (Refresh button / tab switch) always rebuilds; the
+        400ms live-stats poll passes force=False so a tick where nothing
+        new was intercepted costs one cheap list_items() call and nothing
+        else, instead of tearing down and recreating every bubble twice a
+        second -- the same freeze cause fixed for the passive list above."""
         r = self.relay
+        items = []
         if r is not None and hasattr(r, "list_items") and hasattr(r, "intercepted_count"):
-            for it in r.list_items():
-                self._active_item_rows.append(it["id"])
-                self.active_items_list.insert("end", f"#{it['id']}  {it['label']}")
-
-    def _play_selected_active_item(self) -> None:
-        sel = self.active_items_list.curselection()
-        r = self.relay
-        if not sel or r is None or not hasattr(r, "play_item"):
+            items = r.list_items()
+        sig = tuple(it["id"] for it in items)
+        if not force and sig == getattr(self, "_active_sig", None):
             return
-        item_id = self._active_item_rows[sel[0]]
+        self._active_sig = sig
+        self._active_item_rows = list(sig)
+        for child in self.active_chat_content.winfo_children():
+            child.destroy()
+        if not items:
+            tk.Label(self.active_chat_content, bg=PANEL_BG, fg=GREY, font=("Segoe UI", 9, "italic"),
+                      text="Nothing intercepted yet -- start the active key-substitution relay and "
+                           "relay a message.").pack(pady=16)
+            return
+        for it in items:
+            self._add_active_chat_bubble(it)
+        self.after(60, lambda: self.active_chat_canvas.yview_moveto(1.0))
+
+    def _add_active_chat_bubble(self, it: dict) -> None:
+        """Same bubble style as the Sender/Receiver chat and the passive-
+        capture view above -- here every item is always fully decrypted
+        (that is the whole point of the active key-substitution attack),
+        so both a 'before decrypt' and an 'after decrypt' playback button
+        are offered on every bubble."""
+        is_a2b = it["label"] == "A->B"
+        bubble_bg = "#2B7A3D" if is_a2b else "#3A3F4B"
+        bubble_fg = "#E8F5E9" if is_a2b else "#E6E6E6"
+        who = "Sender → Receiver" if is_a2b else "Receiver → Sender"
+
+        out_row = tk.Frame(self.active_chat_content, bg=PANEL_BG)
+        out_row.pack(fill="x", pady=3, padx=4)
+        bubble = tk.Frame(out_row, bg=bubble_bg, padx=10, pady=6)
+        bubble.pack(side="right" if is_a2b else "left", anchor="e" if is_a2b else "w")
+
+        tk.Label(bubble, text=f"{who}  ·  #{it['id']}", bg=bubble_bg, fg=bubble_fg,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        tk.Label(bubble, text="\U0001F3A4  voice message (fully decrypted)", bg=bubble_bg, fg=bubble_fg,
+                 font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 4))
+        btn_row = tk.Frame(bubble, bg=bubble_bg)
+        btn_row.pack(anchor="w")
+        tk.Button(btn_row, text="\U0001F507 Before decrypt", command=lambda i=it["id"]: self._play_active_item_before_decrypt(i),
+                  bg=bubble_bg, fg=bubble_fg, activebackground=bubble_bg, activeforeground=bubble_fg,
+                  relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Button(btn_row, text="▶ After decrypt", command=lambda i=it["id"]: self._play_active_item(i),
+                  bg=bubble_bg, fg=bubble_fg, activebackground=bubble_bg, activeforeground=bubble_fg,
+                  relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(8, 0))
+
+    def _play_active_item(self, item_id: int) -> None:
+        r = self.relay
+        if r is None or not hasattr(r, "play_item"):
+            return
         if r.play_item(item_id):
             self.log("WARNING", f"ACTIVE ATTACK: operator listened to the ORIGINAL intercepted item #{item_id} "
                                  f"before deciding what to substitute it with")
 
-    def _play_selected_active_item_before_decrypt(self) -> None:
-        sel = self.active_items_list.curselection()
+    def _play_active_item_before_decrypt(self, item_id: int) -> None:
         r = self.relay
-        if not sel or r is None or not hasattr(r, "play_item_before_decrypt"):
+        if r is None or not hasattr(r, "play_item_before_decrypt"):
             return
-        item_id = self._active_item_rows[sel[0]]
         if r.play_item_before_decrypt(item_id):
             self.log("WARNING", f"ACTIVE ATTACK: operator listened to the RAW CIPHERTEXT of intercepted "
                                  f"item #{item_id} (before decrypt)")

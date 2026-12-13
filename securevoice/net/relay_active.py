@@ -36,6 +36,7 @@ class ActiveKeySubRelay:
 
         self.link_to_a = VoiceLink("mitm", "sender", mode, pin, on_fingerprint=self.on_fingerprint, on_event=self._tag("A"))
         self.link_to_b = VoiceLink("mitm", "receiver", mode, pin, on_fingerprint=self.on_fingerprint, on_event=self._tag("B"))
+        self._stop = threading.Event()
         self._capture_idx = 0
         self.connected = False
         self.intercepted_count = 0
@@ -111,8 +112,15 @@ class ActiveKeySubRelay:
                                   "(presenting our own identity to both real peers)")
         t_a = threading.Thread(target=self.link_to_a.listen_and_accept, args=("0.0.0.0", self.listen_port), daemon=True)
         t_a.start()
+        # Keep the original 0.3s head start for link_to_a's listen socket
+        # before this thread starts the (CPU-heavy, GIL-holding) RSA
+        # handshake for link_to_b -- without it, chunk delivery to A was
+        # observed to silently stall even though both handshakes still
+        # complete (a pre-existing timing sensitivity, unrelated to the
+        # retry loop below, which only kicks in for actual connect FAILURES
+        # -- i.e. the receiver not listening at all yet).
         time.sleep(0.3)
-        self.link_to_b.connect_out(self.upstream_host, self.upstream_port)
+        self._connect_to_receiver_with_retry()
         t_a.join()
         self.connected = True
 
@@ -128,6 +136,43 @@ class ActiveKeySubRelay:
             on_end=lambda total: self._forward_end(total, self.link_to_a, "B->A"),
             on_raw_chunk=lambda ct: self._collect_raw_chunk(ct, "B->A"),
         )
+
+    def _connect_to_receiver_with_retry(self, retry_seconds: float = 30.0, retry_interval: float = 1.0) -> None:
+        """The real Receiver is very often started a few seconds AFTER the
+        operator clicks 'Start relay' here (or started after the Sender) --
+        unlike TransparentRelay (which waits for the Sender first and only
+        then dials out to the receiver), this used to dial out to the
+        receiver after a flat 0.3s and crash with ConnectionRefusedError the
+        instant the receiver wasn't listening yet. The GUI then misreported
+        that as "this port is already in use" (the generic OSError handler's
+        guess for a DIFFERENT failure -- a bind conflict), which sent the
+        operator looking in the wrong place. Retry instead, for as long as a
+        human plausibly needs to go start the Receiver, and raise a precise
+        error if it still never shows up."""
+        deadline = time.time() + retry_seconds
+        attempt = 0
+        while True:
+            if self._stop.is_set():
+                raise ConnectionError("active relay was stopped before the receiver connection completed")
+            attempt += 1
+            try:
+                self.link_to_b.connect_out(self.upstream_host, self.upstream_port)
+                return
+            except OSError as e:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise OSError(
+                        f"could not reach the real receiver at {self.upstream_host}:{self.upstream_port} "
+                        f"after {attempt} attempt(s) over {retry_seconds:.0f}s ({e}). Make sure the Receiver "
+                        f"window is already connected/listening BEFORE starting this relay, that 'Real "
+                        f"receiver IP' above is that machine's actual LAN IP (not 127.0.0.1 unless it really "
+                        f"is the same machine), and that the Windows Firewall on the receiver's machine "
+                        f"allows the incoming connection."
+                    ) from e
+                self.on_event("INFO", f"[mitm<->B] receiver not reachable yet ({e}) -- retrying "
+                                       f"(attempt {attempt}, {remaining:.0f}s left; start the Receiver now "
+                                       f"if you haven't already) ...")
+                time.sleep(retry_interval)
 
     def _forward_live_chunk(self, pcm_chunk: bytes, outgoing_link: VoiceLink, label: str) -> None:
         """Called for EVERY chunk the instant it is decrypted -- this is
@@ -279,5 +324,6 @@ class ActiveKeySubRelay:
         return True
 
     def close(self) -> None:
+        self._stop.set()
         self.link_to_a.close()
         self.link_to_b.close()
