@@ -284,6 +284,35 @@ class TestVoiceMessageModeRegression(unittest.TestCase):
             sock_a.close()
             sock_b.close()
 
+    def test_send_message_live_true_flags_every_chunk_not_just_end(self):
+        """Regression: send_message(live=True) -- the one-shot path used
+        whenever a genuine live call ends up buffered and resent as a
+        whole (e.g. the Active relay's Hold mode releasing a held live
+        call) -- used to only set the `live` flag on the END marker, never
+        on the chunks themselves, so every chunk defaulted to is_live=False.
+        Since the receiver now decides whether to auto-play from each
+        chunk's OWN is_live flag, a released live call silently stopped
+        auto-playing and got treated like a discrete message instead."""
+        link_a, link_b, sock_a, sock_b = self._make_link_pair(MODE_HARDENED)
+        try:
+            live_flags = []
+            done = threading.Event()
+
+            link_b.start_receiving(
+                lambda pcm: done.set(),
+                on_live_chunk=lambda pcm, is_live: live_flags.append(is_live),
+            )
+            pcm = os.urandom(CHUNK_BYTES * 3)
+            link_a.send_message(pcm, live=True)
+
+            self.assertTrue(done.wait(timeout=5), "never received the full message")
+            self.assertEqual(live_flags, [True, True, True],
+                              "every chunk of a live=True send_message call must be flagged is_live=True")
+        finally:
+            link_b._stop.set()
+            sock_a.close()
+            sock_b.close()
+
 
 class TestLiveCallLoopback(unittest.TestCase):
     """Two VoiceLinks on localhost: one streams a synthetic live source via

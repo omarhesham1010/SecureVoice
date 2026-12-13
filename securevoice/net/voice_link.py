@@ -148,11 +148,23 @@ class VoiceLink:
 
     # -- sending ------------------------------------------------------------
     def send_message(self, pcm_bytes: bytes, *, live: bool = False) -> int:
+        """Bug fix: this used to send every chunk with no `live` flag at
+        all (defaulting to False), only ever setting it on the END marker
+        -- harmless for a genuinely discrete message (correctly False
+        either way), but wrong whenever a LIVE call ends up going through
+        this one-shot path instead of being streamed chunk-by-chunk live
+        (e.g. the Active relay's Hold mode, which buffers a held live
+        call's audio and forwards the whole thing via send_message once
+        the operator releases it): the receiver now decides whether to
+        auto-play a chunk from its OWN is_live flag (see on_live_chunk),
+        so every chunk here must carry the same `live` value as the END,
+        not just the END -- otherwise a released live call silently stops
+        auto-playing and gets treated like a discrete message instead."""
         from securevoice.audio_io import chunk_pcm
         n = 0
         with self._send_lock:
             for piece in chunk_pcm(pcm_bytes):
-                self.session.send_chunk(self._sock, piece)
+                self.session.send_chunk(self._sock, piece, live=live)
                 n += 1
             self.session.send_end(self._sock, total_bytes=len(pcm_bytes), live=live)
         self.on_event("INFO", f"sent 1 message ({n} chunks, {len(pcm_bytes)} bytes of audio) to {self.peer_name}")
