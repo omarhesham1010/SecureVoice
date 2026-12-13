@@ -158,13 +158,13 @@ class ActiveKeySubRelay:
 
         self.link_to_a.start_receiving(
             lambda pcm: self._forward(pcm, self.link_to_a, self.link_to_b, "A->B"),
-            on_live_chunk=lambda chunk: self._forward_live_chunk(chunk, self.link_to_b, "A->B"),
+            on_live_chunk=lambda chunk, is_live: self._forward_live_chunk(chunk, is_live, self.link_to_b, "A->B"),
             on_end=lambda total: self._forward_end(total, self.link_to_a, self.link_to_b, "A->B"),
             on_raw_chunk=lambda ct: self._collect_raw_chunk(ct, "A->B"),
         )
         self.link_to_b.start_receiving(
             lambda pcm: self._forward(pcm, self.link_to_b, self.link_to_a, "B->A"),
-            on_live_chunk=lambda chunk: self._forward_live_chunk(chunk, self.link_to_a, "B->A"),
+            on_live_chunk=lambda chunk, is_live: self._forward_live_chunk(chunk, is_live, self.link_to_a, "B->A"),
             on_end=lambda total: self._forward_end(total, self.link_to_b, self.link_to_a, "B->A"),
             on_raw_chunk=lambda ct: self._collect_raw_chunk(ct, "B->A"),
         )
@@ -217,7 +217,7 @@ class ActiveKeySubRelay:
             return []
         return list(chunk_pcm(pcm))
 
-    def _forward_live_chunk(self, pcm_chunk: bytes, outgoing_link: VoiceLink, label: str) -> None:
+    def _forward_live_chunk(self, pcm_chunk: bytes, is_live: bool, outgoing_link: VoiceLink, label: str) -> None:
         """Called for EVERY chunk the instant it is decrypted -- this is
         what makes a live call through the active relay actually real-time.
         While a .wav substitution is armed, streams that file's OWN chunks
@@ -249,7 +249,7 @@ class ActiveKeySubRelay:
         if not self._msg_substituting[label]:
             self._live_forwarded[label] = True
             try:
-                outgoing_link.send_chunk(pcm_chunk)
+                outgoing_link.send_chunk(pcm_chunk, live=is_live)
             except OSError as e:
                 self.on_event("WARNING", f"[{label}] live relay chunk failed: {e}")
             return
@@ -274,7 +274,7 @@ class ActiveKeySubRelay:
         if chunks:
             idx = self._live_sub_idx[label] % len(chunks)
             try:
-                outgoing_link.send_chunk(chunks[idx])
+                outgoing_link.send_chunk(chunks[idx], live=is_live)
             except OSError as e:
                 self.on_event("WARNING", f"[{label}] live substitute chunk failed: {e}")
             self._live_sub_idx[label] += 1

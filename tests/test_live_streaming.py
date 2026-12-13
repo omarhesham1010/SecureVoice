@@ -257,6 +257,33 @@ class TestVoiceMessageModeRegression(unittest.TestCase):
             sock_a.close()
             sock_b.close()
 
+    def test_a_discrete_messages_chunks_are_flagged_not_live(self):
+        """Regression: a discrete voice message used to get auto-played the
+        instant it arrived, the same as a live call, because on_live_chunk
+        fired for every chunk with no way to tell the two apart. Each CHUNK
+        now carries its own is_live flag (not just the END), so the
+        receiver can tell a message's chunks from a live call's chunks
+        immediately and only auto-play the latter."""
+        link_a, link_b, sock_a, sock_b = self._make_link_pair(MODE_HARDENED)
+        try:
+            live_flags = []
+            done = threading.Event()
+
+            link_b.start_receiving(
+                lambda pcm: done.set(),
+                on_live_chunk=lambda pcm, is_live: live_flags.append(is_live),
+            )
+            pcm = os.urandom(CHUNK_BYTES * 3)
+            link_a.send_message(pcm)
+
+            self.assertTrue(done.wait(timeout=5), "never received the full message")
+            self.assertEqual(live_flags, [False, False, False],
+                              "a discrete message's chunks must all be flagged is_live=False")
+        finally:
+            link_b._stop.set()
+            sock_a.close()
+            sock_b.close()
+
 
 class TestLiveCallLoopback(unittest.TestCase):
     """Two VoiceLinks on localhost: one streams a synthetic live source via
@@ -298,8 +325,10 @@ class TestLiveCallLoopback(unittest.TestCase):
         closed = threading.Event()
         incoming = queue.Queue()
         outgoing = queue.Queue()
-        sender.start_receiving(None, incoming.put, on_closed=closed.set)
-        receiver.start_receiving(None, outgoing.put)
+        live_flags = []
+        sender.start_receiving(None, lambda pcm, is_live: (incoming.put(pcm), live_flags.append(is_live)),
+                                on_closed=closed.set)
+        receiver.start_receiving(None, lambda pcm, is_live: outgoing.put(pcm))
 
         stop_sender = threading.Event()
         stop_receiver = threading.Event()
@@ -317,19 +346,23 @@ class TestLiveCallLoopback(unittest.TestCase):
         self.assertFalse(rx.is_alive())
         receiver.close()
         self.assertTrue(closed.wait(timeout=5))
-        return chunks
+        return chunks, live_flags
 
     def test_live_call_hardened_mode(self):
-        chunks = self._run_live_call(MODE_HARDENED)
+        chunks, live_flags = self._run_live_call(MODE_HARDENED)
         self.assertGreaterEqual(len(chunks), 2, "expected multiple live chunks to arrive")
         for pcm in chunks:
             self.assertEqual(len(pcm), CHUNK_BYTES)
+        self.assertTrue(live_flags and all(live_flags),
+                         "a genuine live call's chunks must all be flagged is_live=True")
 
     def test_live_call_insecure_mode(self):
-        chunks = self._run_live_call(MODE_INSECURE)
+        chunks, live_flags = self._run_live_call(MODE_INSECURE)
         self.assertGreaterEqual(len(chunks), 2, "expected multiple live chunks to arrive")
         for pcm in chunks:
             self.assertEqual(len(pcm), CHUNK_BYTES)
+        self.assertTrue(live_flags and all(live_flags),
+                         "a genuine live call's chunks must all be flagged is_live=True")
 
 
 if __name__ == "__main__":

@@ -78,6 +78,11 @@ class PeerSession:
     # Set by recv_chunk() on every END -- whether the SENDER declared that
     # message/call a genuine live call (see VoiceLink.send_end/send_message).
     last_recv_was_live: bool = field(default=False, init=False)
+    # Same thing, but per CHUNK rather than only at END -- set by recv_chunk()
+    # on every CHUNK, so the receiver (and a relay forwarding chunks) knows
+    # immediately whether THIS chunk belongs to a live call or a discrete
+    # message, instead of having to wait for the END to find out.
+    last_recv_chunk_live: bool = field(default=False, init=False)
 
     # -- handshake ------------------------------------------------------
     def _exchange_hello(self, sock: socket.socket) -> None:
@@ -137,7 +142,7 @@ class PeerSession:
         return self.keys
 
     # -- audio stream -----------------------------------------------------
-    def send_chunk(self, sock: socket.socket, pcm_bytes: bytes) -> int:
+    def send_chunk(self, sock: socket.socket, pcm_bytes: bytes, live: bool = False) -> int:
         seq = self.send_seq
         self.send_seq += 1
         enc = encrypt_chunk(self.keys, seq, pcm_bytes, self.mode, direction=self._direction(sending=True))
@@ -146,6 +151,13 @@ class PeerSession:
             "iv_des": b64e(enc.iv_des) if enc.iv_des else None,
             "iv_aes": b64e(enc.iv_aes) if enc.iv_aes else None,
             "mac": b64e(enc.mac) if enc.mac else None,
+            # Same UI-hint-only status as END's "live" flag below (not
+            # covered by any MAC) -- but known PER CHUNK, as it's sent,
+            # rather than only once the whole message/call ends. This is
+            # what lets the receiver (and a relay forwarding chunks) tell
+            # a live call's chunk from a discrete push-to-talk message's
+            # chunk the instant it arrives, instead of only at the END.
+            "live": bool(live),
         })
         return seq
 
@@ -196,6 +208,7 @@ class PeerSession:
         # still unreadable" always gets it, even for a chunk that turns out
         # to fail its MAC check.
         self.last_recv_ct = chunk.ct
+        self.last_recv_chunk_live = bool(msg.get("live", False))
         pcm = decrypt_chunk(self.keys, chunk, self.mode, self.last_recv_seq, direction=self._direction(sending=False))
         if not 0 < len(pcm) <= CHUNK_BYTES or len(pcm) % 2:
             raise ProtocolError("invalid PCM size")

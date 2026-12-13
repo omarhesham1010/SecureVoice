@@ -1497,12 +1497,14 @@ class SecureVoiceApp(tk.Tk):
         # which way the peer will choose to send on any given turn (that
         # choice can now change mid-connection, see _update_call_mode_lock),
         # so it must handle either a discrete voice message or a live
-        # call's chunk stream at any time. _on_message_received skips the
-        # redundant full-message playback when the chunks were already
-        # played live as they arrived (see _on_live_chunk_received).
+        # call's chunk stream at any time. _on_live_chunk_received only
+        # auto-plays chunks flagged is_live (a genuine live call); a
+        # discrete message's chunks are never auto-played -- see
+        # _on_message_received, which never plays them either, only once
+        # the user explicitly clicks Play in the chat history.
         link.start_receiving(
             lambda pcm: self._on_message_received(link, pcm),
-            on_live_chunk=lambda pcm: self._on_live_chunk_received(link, pcm),
+            on_live_chunk=lambda pcm, is_live: self._on_live_chunk_received(link, pcm, is_live),
             on_closed=lambda: self.after(0, self._finish_link, link, "idle"),
         )
 
@@ -1528,40 +1530,31 @@ class SecureVoiceApp(tk.Tk):
             already_played_live = self._live_chunk_seen
             self._live_chunk_seen = False
             if already_played_live:
-                # This message's chunks were already pushed to the speaker
-                # and played the instant each one arrived, so playing the
-                # reassembled full buffer again would be an audible echo of
-                # what was just heard live. Stop/reset the speaker for
-                # whatever comes next on this same connection, but skip the
-                # save (and the save keeps _live_recv_buf's own flush on
-                # disconnect from double-saving the same audio).
+                # A genuine live call's chunks were already pushed to the
+                # speaker and played the instant each one arrived, so
+                # there's nothing left to do here but stop/reset the
+                # speaker for whatever comes next on this same connection
+                # -- skip the save (and the save keeps _live_recv_buf's own
+                # flush on disconnect from double-saving the same audio).
                 self._stop_live_speaker(save_history=False)
-        # The wire protocol has no separate framing for "live call" vs
-        # "push-to-talk message" at the CHUNK level -- every chunk of
-        # either kind arrives through the exact same on_live_chunk path, so
-        # already_played_live alone can't tell them apart. What DOES say
-        # which one this was is the sender's own explicit declaration on
-        # this message's END (VoiceLink.last_recv_was_live, set by
-        # send_message(live=...)/start_live_call_send) -- trustworthy even
-        # through the active MITM relay, which now forwards that same flag
-        # rather than the receiver trying to re-derive it from chunk
-        # arrival timing (unreliable once a relay's own latency/jitter is
-        # in the path -- that guesswork is what used to mislabel either
-        # everything or nothing as "live call").
         was_real_live_call = link.last_recv_was_live
         prefix = "livecall" if was_real_live_call else "received"
         path = os.path.join(RECEIVED_DIR, f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.wav")
         audio_io.save_wav(path, pcm)
         if already_played_live:
-            kind = "live call" if was_real_live_call else "voice message"
-            self.log("INFO", f"received a {kind} ({len(pcm)} bytes) -> saved to {path} "
+            self.log("INFO", f"received a live call ({len(pcm)} bytes) -> saved to {path} "
                               f"(already played live, chunk by chunk, as it arrived)")
         else:
-            self.log("INFO", f"received a voice message ({len(pcm)} bytes) -> saved to {path}, playing...")
-            audio_io.play_pcm(pcm)
+            # A discrete push-to-talk message is never auto-played on
+            # arrival -- it only gets played when the user explicitly
+            # clicks Play on its bubble in the chat history below.
+            self.log("INFO", f"received a voice message ({len(pcm)} bytes) -> saved to {path}, "
+                              f"click Play in the conversation below to listen")
         self.after(0, self._refresh_history)
 
-    def _on_live_chunk_received(self, link, pcm_chunk: bytes) -> None:
+    def _on_live_chunk_received(self, link, pcm_chunk: bytes, is_live: bool) -> None:
+        if not is_live:
+            return  # a discrete message's chunk -- never auto-played, see _on_message_received
         with self._live_audio_lock:
             if self.link is not link:
                 return

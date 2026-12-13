@@ -249,7 +249,7 @@ class TestActiveRelayLiveCallIsRealTime(unittest.TestCase):
 
         def _accept_and_receive():
             receiver.listen_and_accept("127.0.0.1", receiver_port)
-            receiver.start_receiving(None, on_live_chunk=live_chunks_received.append)
+            receiver.start_receiving(None, on_live_chunk=lambda pcm, is_live: live_chunks_received.append(pcm))
 
         t_recv = threading.Thread(target=_accept_and_receive, daemon=True)
         t_recv.start()

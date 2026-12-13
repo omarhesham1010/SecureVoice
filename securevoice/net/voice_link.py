@@ -158,16 +158,19 @@ class VoiceLink:
         self.on_event("INFO", f"sent 1 message ({n} chunks, {len(pcm_bytes)} bytes of audio) to {self.peer_name}")
         return n
 
-    def send_chunk(self, pcm_bytes: bytes) -> None:
+    def send_chunk(self, pcm_bytes: bytes, *, live: bool = False) -> None:
         """Sends exactly one already-chunk-sized piece of raw PCM right now,
         without an END marker -- the low-level primitive `send_message` and
         `start_live_call_send` both build on. Exposed publicly so a relay
         (ActiveKeySubRelay) can forward each decrypted chunk to the other
         side AS IT ARRIVES instead of buffering a whole message/call first,
         which is what makes a live call through the active MITM feel live
-        instead of silent-then-one-big-burst at hangup."""
+        instead of silent-then-one-big-burst at hangup. `live` tells the
+        receiver (and any relay forwarding this chunk onward) whether this
+        chunk belongs to a genuine live call or a discrete push-to-talk
+        message -- see on_live_chunk's is_live parameter in start_receiving."""
         with self._send_lock:
-            self.session.send_chunk(self._sock, pcm_bytes)
+            self.session.send_chunk(self._sock, pcm_bytes, live=live)
 
     def send_end(self, total_bytes: int | None = None, *, live: bool = False) -> None:
         """Sends the END marker that closes out a message/call segment,
@@ -183,10 +186,16 @@ class VoiceLink:
         MAX_MESSAGE_SECONDS buffering cap (see `overflow` below); a call
         longer than that cap never calls on_message_pcm at all (by design,
         for the plain Sender/Receiver, where "message" mode is capped
-        anyway). If `on_live_chunk` is given, it is also called immediately
-        with every chunk's raw PCM as soon as it is received (used by
-        live-call mode for near-instant playback) -- both callbacks can
-        coexist safely, each in addition to the other. `on_raw_chunk`
+        anyway). If `on_live_chunk` is given, it is called as
+        on_live_chunk(pcm_bytes, is_live) immediately with every chunk's raw
+        PCM as soon as it is received, plus whether the SENDER declared this
+        particular chunk part of a genuine live call (vs. a discrete
+        push-to-talk message) -- used by live-call mode for near-instant
+        playback, specifically of chunks where is_live is True, since a
+        discrete message's chunks must NOT be played automatically as they
+        arrive (only on an explicit Play click once the message is fully
+        received). Both callbacks can coexist safely, each in addition to
+        the other. `on_raw_chunk`
         (optional), if given, is called with the chunk's raw CIPHERTEXT
         bytes (chunk.ct, straight off the wire, before decrypt_chunk() ever
         touches it) -- this is what lets a MITM demo play/compare "before
@@ -233,7 +242,7 @@ class VoiceLink:
                 if on_raw_chunk is not None and self.session.last_recv_ct is not None:
                     on_raw_chunk(self.session.last_recv_ct)
                 if on_live_chunk is not None:
-                    on_live_chunk(pcm)
+                    on_live_chunk(pcm, self.session.last_recv_chunk_live)
                 if on_message_pcm is not None and not overflow:
                     buffered_bytes += len(pcm)
                     if buffered_bytes > max_bytes:
@@ -284,7 +293,7 @@ class VoiceLink:
                     return
                 try:
                     with self._send_lock:
-                        self.session.send_chunk(self._sock, pcm_bytes)
+                        self.session.send_chunk(self._sock, pcm_bytes, live=True)
                 except OSError as exc:
                     self.on_event("WARNING", f"live send failed: {exc}")
                     send_failed.set()
