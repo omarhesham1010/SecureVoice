@@ -2044,6 +2044,7 @@ class SecureVoiceApp(tk.Tk):
             hold_btn_row.pack(anchor="w", pady=(6, 0))
             _mkbtn(hold_btn_row, "✓ Let it through", lambda i=it["id"]: self._resolve_held_item(i, "through"))
             _mkbtn(hold_btn_row, "\U0001F501 Substitute with…", lambda i=it["id"]: self._resolve_held_item(i, "substitute"))
+            _mkbtn(hold_btn_row, "\U0001F3A4 Record new…", lambda i=it["id"]: self._held_record_and_substitute(i))
 
     def _play_active_item(self, item_id: int) -> None:
         r = self.relay
@@ -2069,16 +2070,18 @@ class SecureVoiceApp(tk.Tk):
         else:
             self.log("INFO", "ACTIVE ATTACK: switched to automatic mode -- the substitution rules below apply")
 
-    def _resolve_held_item(self, item_id: int, action: str) -> None:
+    def _resolve_held_item(self, item_id: int, action: str, path: str | None = None) -> None:
         """Called from a HELD bubble's own buttons -- the relay thread that
         intercepted this specific message is blocked waiting on exactly
         this decision (see ActiveKeySubRelay._hold_for_review), so nothing
-        else needs to happen here besides telling it what to do."""
+        else needs to happen here besides telling it what to do. `path` is
+        already known when called from the record-new-for-this-item dialog
+        (_held_record_and_substitute); otherwise (the plain 'Substitute
+        with...' button) it's picked here via a file dialog."""
         r = self.relay
         if r is None or not hasattr(r, "resolve_held_item"):
             return
-        path = None
-        if action == "substitute":
+        if action == "substitute" and path is None:
             path = filedialog.askopenfilename(
                 title="Choose what the receiver gets instead", initialdir=RECEIVED_DIR,
                 filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")])
@@ -2088,6 +2091,83 @@ class SecureVoiceApp(tk.Tk):
             self.log("WARNING", f"ACTIVE ATTACK: message #{item_id} "
                                  f"{'substituted with ' + path if action == 'substitute' else 'let through unmodified'}")
             self._refresh_active_items()
+
+    def _held_record_and_substitute(self, item_id: int) -> None:
+        """'Record new...' on a HELD bubble -- a small self-contained
+        Record/Stop -> Play preview -> Confirm dialog, same record-then-
+        listen-then-confirm discipline as the automatic-mode 'Record new
+        now' button, but scoped to resolving THIS one held message. Closing
+        the dialog without confirming leaves the item held, decide later."""
+        win = tk.Toplevel(self)
+        win.title(f"Record a substitute for message #{item_id}")
+        win.configure(bg=PANEL_BG)
+        win.transient(self)
+
+        state = {"recording": False, "stop_event": threading.Event(), "path": None}
+        status_var = tk.StringVar(value="Not recording yet.")
+        tk.Label(win, textvariable=status_var, bg=PANEL_BG, fg=GREY, wraplength=320, justify="left").pack(
+            padx=14, pady=(14, 8))
+
+        btn_row = tk.Frame(win, bg=PANEL_BG)
+        btn_row.pack(padx=14, pady=(0, 14))
+
+        record_btn = ttk.Button(btn_row, text="\U0001F3A4 Record")
+        play_btn = ttk.Button(btn_row, text="▶ Play")
+        confirm_btn = ttk.Button(btn_row, text="✓ Use this, substitute now")
+        cancel_btn = ttk.Button(btn_row, text="Cancel (keep held)", command=win.destroy)
+        for b in (record_btn, play_btn, confirm_btn, cancel_btn):
+            b.pack(side="left", padx=4)
+        play_btn.state(["disabled"])
+        confirm_btn.state(["disabled"])
+
+        def _finish(path):
+            state["recording"] = False
+            state["path"] = path
+            record_btn.configure(text="\U0001F3A4 Record")
+            status_var.set(f"Recorded: {os.path.basename(path)} -- listen below, then confirm.")
+            play_btn.state(["!disabled"])
+            confirm_btn.state(["!disabled"])
+
+        def _run():
+            pcm = audio_io.record_pcm(MAX_MESSAGE_SECONDS, stop_event=state["stop_event"])
+            path = os.path.join(CAPTURE_DIR, f"substitute_held_{item_id}_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+            audio_io.save_wav(path, pcm)
+            self.after(0, lambda: _finish(path))
+
+        def _toggle():
+            if not state["recording"]:
+                state["recording"] = True
+                state["stop_event"].clear()
+                record_btn.configure(text="■ Stop")
+                status_var.set("Recording... click Stop when done.")
+                play_btn.state(["disabled"])
+                confirm_btn.state(["disabled"])
+                threading.Thread(target=_run, daemon=True).start()
+            else:
+                state["stop_event"].set()
+
+        def _play():
+            if not state["path"]:
+                return
+            try:
+                pcm = audio_io.load_wav_pcm(state["path"])
+            except OSError as e:
+                messagebox.showerror("Can't load this file", str(e))
+                return
+            if not audio_io.play_pcm(pcm):
+                messagebox.showwarning("No audio output device",
+                                        "Couldn't find a usable audio output device, so nothing was played.")
+
+        def _confirm():
+            if not state["path"]:
+                return
+            path = state["path"]
+            win.destroy()
+            self._resolve_held_item(item_id, "substitute", path)
+
+        record_btn.configure(command=_toggle)
+        play_btn.configure(command=_play)
+        confirm_btn.configure(command=_confirm)
 
     def _substitute_choice_passthrough(self) -> None:
         r = self.relay
