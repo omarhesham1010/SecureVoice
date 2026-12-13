@@ -17,6 +17,38 @@ from securevoice.crypto import keys as keymod
 from securevoice.net.peer_session import PeerSession
 
 
+def _enable_keepalive(sock: socket.socket) -> None:
+    """A real laptop-to-laptop demo sits on Wi-Fi, and Windows's default
+    power-saving setting for a Wi-Fi adapter ("Allow the computer to turn
+    off this device to save power") plus most home-router NAT tables will
+    silently drop an idle TCP connection with no FIN/RST either side ever
+    sees -- the next send/recv on it then just fails outright ("connection
+    closed in the middle" with nothing wrong in the app). Turning on
+    SO_KEEPALIVE makes the OS itself probe an idle connection and notice a
+    truly-dead peer (or NAT-dropped mapping) proactively, and on
+    Windows/Linux/macOS tightens the probe interval below each OS's very
+    long default (2 hours) so a demo-length idle gap is actually covered.
+    Never raises -- a platform without one of these knobs just keeps the
+    OS default keepalive timing instead of failing to connect at all."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    try:
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):  # Windows
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 20_000, 5_000))  # on, 20s idle, 5s interval
+        else:  # Linux/macOS
+            for opt, value in (
+                (getattr(socket, "TCP_KEEPIDLE", None), 20),
+                (getattr(socket, "TCP_KEEPINTVL", None), 5),
+                (getattr(socket, "TCP_KEEPCNT", None), 4),
+            ):
+                if opt is not None:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+    except OSError:
+        pass  # best-effort tuning only -- SO_KEEPALIVE above is already on
+
+
 class VoiceLink:
     def __init__(self, my_name: str, peer_name: str, mode: str, pin: str = "4821",
                  on_fingerprint=None, on_event=print):
@@ -50,6 +82,7 @@ class VoiceLink:
                 raise ConnectionError("connection cancelled")
             self.session.handshake_as_initiator(s)
             s.settimeout(None)
+            _enable_keepalive(s)
             self._after_handshake()
         except Exception:
             self.close()
@@ -86,6 +119,7 @@ class VoiceLink:
                 self.on_event("INFO", f"connection from {addr[0]}:{addr[1]}, attempting handshake ...")
                 self.session.handshake_as_responder(conn)
                 conn.settimeout(None)
+                _enable_keepalive(conn)
             except (ConnectionError, OSError, ValueError, KeyError, TypeError, EOFError) as e:
                 if not self._stop.is_set():
                     self.on_event("WARNING", f"handshake with {addr[0]}:{addr[1]} failed: {e}; still listening")

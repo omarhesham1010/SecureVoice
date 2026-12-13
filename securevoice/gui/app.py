@@ -755,51 +755,25 @@ class SecureVoiceApp(tk.Tk):
         self.active_opts = self._collapsible(
             self.mitm_tab, "Active attack (key-substitution relay only)", padding=10)
 
-        self.substitute_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(self.active_opts,
-                         text="Replace every intercepted message with a different .wav file before forwarding it on",
-                         variable=self.substitute_var).grid(row=0, column=0, columnspan=3, sticky="w", pady=2)
-        self.substitute_path_var = tk.StringVar(value="(no file chosen)")
-        ttk.Label(self.active_opts, textvariable=self.substitute_path_var, foreground=GREY).grid(
-            row=1, column=0, sticky="w", padx=(20, 10))
-        ttk.Button(self.active_opts, text="Choose .wav …",
-                   command=self._choose_substitute_file).grid(row=1, column=1, sticky="w")
-        self.substitute_record_btn = ttk.Button(self.active_opts, text="\U0001F3A4  Record a substitute message",
-                                                 command=self._toggle_substitute_recording)
-        self.substitute_record_btn.grid(row=1, column=2, sticky="w", padx=(10, 0))
-        self._substitute_recording = False
-        self._stop_substitute_record = threading.Event()
-        ttk.Label(self.active_opts,
-                  text="Pick any received/*.wav (or your own) live during the demo -- the real peers never hear "
-                       "the original, they hear this file instead.",
-                  foreground=GREY, wraplength=760, justify="left").grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        def _section_header(parent, row, text):
+            # ttk.Label (not tk.Label) so _on_relay_type_change's blanket
+            # child.state(...) call below -- which every other widget in
+            # this section already relies on to grey the whole tab in/out --
+            # works on this one too instead of raising AttributeError.
+            ttk.Label(parent, text=text, foreground=self.accent, font=("Segoe UI", 9, "bold")).grid(
+                row=row, column=0, columnspan=3, sticky="w", pady=(10 if row else 0, 2))
 
-        last_play_row = ttk.Frame(self.active_opts)
-        last_play_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        self.play_intercepted_before_btn = ttk.Button(
-            last_play_row, text="\U0001F507  Play Last (BEFORE decrypt -- raw ciphertext/noise)",
-            command=self._play_last_intercepted_before_decrypt)
-        self.play_intercepted_before_btn.pack(side="left")
-        self.play_intercepted_btn = ttk.Button(
-            last_play_row, text="\U0001F50A  Play Last (AFTER decrypt -- real audio)",
-            command=self._play_last_intercepted)
-        self.play_intercepted_btn.pack(side="left", padx=(8, 0))
+        # -- 1. Listen -------------------------------------------------------
+        _section_header(self.active_opts, 0,
+                         "\U0001F3A7  Listen -- every intercepted message, both directions")
         ttk.Label(self.active_opts,
-                  text="Same last message, your choice of side: raw wire bytes (should sound like static) "
-                       "vs. what this relay actually recovered -- only possible here, because only the full "
-                       "key-substitution relay ever holds a real session key.",
+                  text="Same chat view as the Sender/Receiver windows -- always fully decrypted here. Each "
+                       "bubble has its own 'Before decrypt' (raw ciphertext) and 'After decrypt' (real audio) "
+                       "buttons.",
                   foreground=GREY, wraplength=760, justify="left").grid(
-            row=4, column=0, columnspan=3, sticky="w")
-
-        ttk.Label(self.active_opts,
-                  text="Intercepted messages -- same chat view as the Sender/Receiver windows (always fully "
-                       "decrypted here): listen to the ORIGINAL, before or after decrypt, at your leisure, "
-                       "then pick what the receiver gets instead:",
-                  foreground=GREY, wraplength=760, justify="left").grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(10, 2))
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6))
         active_list_row = ttk.Frame(self.active_opts)
-        active_list_row.grid(row=6, column=0, columnspan=3, sticky="we")
+        active_list_row.grid(row=2, column=0, columnspan=3, sticky="we")
         active_chat_outer = tk.Frame(active_list_row, bg=PANEL_BG)
         active_chat_outer.pack(side="left", fill="both", expand=True)
         self.active_chat_canvas = tk.Canvas(active_chat_outer, background=PANEL_BG, highlightthickness=0, height=220)
@@ -819,22 +793,44 @@ class SecureVoiceApp(tk.Tk):
         active_btns.pack(side="left", padx=(8, 0), anchor="n")
         ttk.Button(active_btns, text="Refresh", command=self._refresh_active_items).pack(fill="x")
 
-        sub_choice = ttk.Frame(self.active_opts)
-        sub_choice.grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        ttk.Label(sub_choice, text="For the NEXT intercepted message, forward:").pack(side="left")
+        # -- 2. Substitute what the receiver gets -----------------------------
+        _section_header(self.active_opts, 3, "\U0001F501  Substitute what the receiver hears")
+
+        once_row = ttk.Frame(self.active_opts)
+        once_row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        ttk.Label(once_row, text="Next message only:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self.substitute_once_var = tk.BooleanVar(value=False)
-        ttk.Button(sub_choice, text="(a) Let it through unmodified",
-                   command=self._substitute_choice_passthrough).pack(side="left", padx=(8, 4))
-        ttk.Button(sub_choice, text="(b) Record new now, then substitute",
+        ttk.Button(once_row, text="Let it through",
+                   command=self._substitute_choice_passthrough).pack(side="left", padx=(0, 4))
+        ttk.Button(once_row, text="Record new, then swap",
                    command=self._substitute_choice_record_now).pack(side="left", padx=4)
-        ttk.Button(sub_choice, text="(c) Use a pre-recorded .wav, once",
+        ttk.Button(once_row, text="Use a saved .wav",
                    command=self._substitute_choice_use_existing_once).pack(side="left", padx=4)
         ttk.Label(self.active_opts,
-                  text="(a)/(b)/(c) act on just the next message then revert to passthrough; the sticky "
-                       "'Replace every intercepted message' checkbox above still applies to every message "
-                       "until unchecked, for the original always-on demo behavior.",
+                  text="Applies to just the next intercepted message, then reverts to passthrough.",
                   foreground=GREY, wraplength=760, justify="left").grid(
-            row=8, column=0, columnspan=3, sticky="w", pady=(4, 0))
+            row=5, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        self.substitute_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.active_opts,
+                         text="Always replace every intercepted message with a .wav file (until unchecked)",
+                         variable=self.substitute_var).grid(row=6, column=0, columnspan=3, sticky="w", pady=2)
+        sticky_row = ttk.Frame(self.active_opts)
+        sticky_row.grid(row=7, column=0, columnspan=3, sticky="w", padx=(20, 0), pady=(0, 2))
+        self.substitute_path_var = tk.StringVar(value="(no file chosen)")
+        ttk.Label(sticky_row, textvariable=self.substitute_path_var, foreground=GREY, width=28).pack(side="left")
+        ttk.Button(sticky_row, text="Choose .wav …",
+                   command=self._choose_substitute_file).pack(side="left", padx=(10, 4))
+        self.substitute_record_btn = ttk.Button(sticky_row, text="\U0001F3A4  Record one now",
+                                                 command=self._toggle_substitute_recording)
+        self.substitute_record_btn.pack(side="left", padx=(4, 0))
+        self._substitute_recording = False
+        self._stop_substitute_record = threading.Event()
+        ttk.Label(self.active_opts,
+                  text="This checkbox is independent of the buttons above it -- it keeps substituting every "
+                       "message (any received/*.wav, or your own) until you untick it.",
+                  foreground=GREY, wraplength=760, justify="left").grid(
+            row=8, column=0, columnspan=3, sticky="w", pady=(0, 4))
         self._active_item_rows: list[dict] = []   # parallel to active_items_list rows
         self._on_relay_type_change()
 
@@ -1770,29 +1766,6 @@ class SecureVoiceApp(tk.Tk):
         self._refresh_passive_live_only()
         self._refresh_active_items(force=False)
         self.after(400, self._poll_mitm_stats)
-
-    def _play_last_intercepted(self):
-        r = self.relay
-        if r is None or not hasattr(r, "play_last"):
-            messagebox.showinfo("No active relay", "Start the active key-substitution relay first -- "
-                                                     "the transparent relay never decrypts anything, so it "
-                                                     "has nothing to play.")
-            return
-        if r.play_last():
-            self.log("WARNING", f"ACTIVE ATTACK: played back last intercepted {r.last_label} message live")
-        else:
-            messagebox.showinfo("Nothing intercepted yet", "No message has been intercepted yet.")
-
-    def _play_last_intercepted_before_decrypt(self):
-        r = self.relay
-        if r is None or not hasattr(r, "play_last_before_decrypt"):
-            messagebox.showinfo("No active relay", "Start the active key-substitution relay first.")
-            return
-        if r.play_last_before_decrypt():
-            self.log("WARNING", f"ACTIVE ATTACK: played back last intercepted {r.last_label} message "
-                                 f"BEFORE decrypt (raw ciphertext)")
-        else:
-            messagebox.showinfo("Nothing intercepted yet", "No message has been intercepted yet.")
 
     # -- Browsable passive-capture list (ask #2) ------------------------------
 
