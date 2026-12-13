@@ -40,6 +40,19 @@ LIVE_QUEUE_CHUNKS = 5
 # growing memory without bound) is still the right tradeoff.
 SPEAKER_QUEUE_CHUNKS = (MAX_MESSAGE_SECONDS * 1000) // CHUNK_MS
 
+# LiveSpeakerStreamer used to open the real output stream on the very
+# FIRST pushed chunk, with nothing else queued ahead of it -- zero slack
+# against jitter. Any chunk that arrived even a little late (normal over a
+# real network, or through a relay hop) missed its 200ms playback window
+# entirely: the audio callback found the queue empty and wrote silence,
+# an audible gap in the MIDDLE of the message/call, not corruption of the
+# data itself (every chunk still arrives intact, just occasionally a
+# little late). Buffering a couple of chunks ahead before the stream
+# actually starts playing absorbs that normal jitter at the cost of a
+# small, fixed startup delay -- the same prebuffering tradeoff any real
+# streaming player makes.
+PREBUFFER_CHUNKS = 2
+
 try:
     import sounddevice as sd
     _HAVE_AUDIO = True
@@ -265,16 +278,27 @@ class LiveSpeakerStreamer:
     writing silence on underrun (rather than blocking) since jitter over a
     real network link is expected. On a machine with no audio device this
     is a no-op sink -- pushed chunks are simply dropped -- so the rest of
-    the pipeline keeps running without a speaker."""
+    the pipeline keeps running without a speaker.
+
+    The real sd.OutputStream isn't opened by start() itself -- only once
+    PREBUFFER_CHUNKS have actually been pushed (see push()/_open_stream()).
+    Opening it immediately on the very first chunk, with nothing else
+    queued ahead, left zero slack: a chunk arriving even slightly late
+    (normal over a real network or through a relay hop) missed its 200ms
+    playback window, and the audio callback found the queue empty and
+    wrote silence -- an audible gap in the middle of the message/call, not
+    data corruption (every chunk still arrives intact, just occasionally
+    a little late). A couple of chunks of head start absorbs that."""
 
     def __init__(self):
         self._stream = None
+        self._armed = False
         self._queue: "queue.Queue[bytes]" = queue.Queue(maxsize=SPEAKER_QUEUE_CHUNKS)
 
     def start(self) -> None:
-        if not have_audio_device():
-            return  # no-op sink: push() will just drop chunks
+        self._armed = have_audio_device()  # push() will just drop chunks otherwise
 
+    def _open_stream(self) -> None:
         def _audio_cb(outdata, frames, _time, _status):
             try:
                 chunk = self._queue.get_nowait()
@@ -294,7 +318,7 @@ class LiveSpeakerStreamer:
         self._stream.start()
 
     def push(self, pcm_bytes: bytes) -> None:
-        if self._stream is None:
+        if not self._armed:
             return  # no audio device: drop silently, pipeline still runs
         try:
             self._queue.put_nowait(pcm_bytes)
@@ -307,6 +331,8 @@ class LiveSpeakerStreamer:
                 self._queue.put_nowait(pcm_bytes)
             except queue.Full:
                 pass
+        if self._stream is None and self._queue.qsize() >= PREBUFFER_CHUNKS:
+            self._open_stream()
 
     def stop(self, wait_for_drain: bool = True, max_wait: float = 2.0) -> None:
         """Stops playback. By default waits for whatever is still queued
@@ -320,6 +346,12 @@ class LiveSpeakerStreamer:
         used to all sit in the queue and then get discarded here, unheard.
         Pass wait_for_drain=False for an immediate hard stop (e.g. the app
         closing)."""
+        if self._stream is None and self._armed and not self._queue.empty():
+            # A message shorter than PREBUFFER_CHUNKS (e.g. a single
+            # chunk) never crossed the threshold to open the stream at
+            # all -- open it now so what little there is still plays,
+            # rather than silently discarding it below.
+            self._open_stream()
         if self._stream is not None and wait_for_drain:
             deadline = time.time() + max_wait
             while not self._queue.empty() and time.time() < deadline:

@@ -137,7 +137,8 @@ class TestLiveSpeakerStreamerKeepsFullBurstNotJustTail(unittest.TestCase):
     def test_a_burst_larger_than_the_old_cap_is_not_truncated(self):
         speaker = audio_io.LiveSpeakerStreamer()
         from unittest.mock import MagicMock
-        speaker._stream = MagicMock()
+        speaker._armed = True
+        speaker._open_stream = lambda: None  # don't actually open a real device mid-test
 
         n_chunks = 30  # 6s of audio -- comfortably more than the old 5-chunk/1s cap
         pushed = [os.urandom(CHUNK_BYTES) for _ in range(n_chunks)]
@@ -155,6 +156,40 @@ class TestLiveSpeakerStreamerKeepsFullBurstNotJustTail(unittest.TestCase):
         mic = audio_io.LiveMicStreamer()
         self.assertEqual(mic._queue.maxsize, audio_io.LIVE_QUEUE_CHUNKS)
         self.assertEqual(audio_io.LIVE_QUEUE_CHUNKS, 5)
+
+
+class TestLiveSpeakerStreamerPrebuffersAgainstJitter(unittest.TestCase):
+    """Regression test: opening the real output stream on the very FIRST
+    pushed chunk left zero slack -- any chunk arriving even a little late
+    (normal jitter over a real network or relay hop) missed its playback
+    window and the callback wrote silence, an audible gap in the MIDDLE
+    of the message/call (not data corruption -- every chunk still arrives
+    intact). The stream must not open until PREBUFFER_CHUNKS have already
+    been queued, so there is a cushion before playback starts."""
+
+    def test_stream_does_not_open_before_prebuffer_threshold(self):
+        speaker = audio_io.LiveSpeakerStreamer()
+        speaker._armed = True
+        opened = []
+        speaker._open_stream = lambda: opened.append(True) or setattr(speaker, "_stream", object())
+
+        for _ in range(audio_io.PREBUFFER_CHUNKS - 1):
+            speaker.push(b"\x00\x00" * 100)
+        self.assertEqual(opened, [], "stream opened before enough chunks were buffered")
+
+        speaker.push(b"\x00\x00" * 100)  # crosses the threshold
+        self.assertEqual(opened, [True], "stream did not open once the prebuffer threshold was reached")
+
+    def test_a_short_message_under_the_threshold_still_plays_on_stop(self):
+        speaker = audio_io.LiveSpeakerStreamer()
+        speaker._armed = True
+        opened = []
+        speaker._open_stream = lambda: opened.append(True) or setattr(speaker, "_stream", object())
+
+        speaker.push(b"\x00\x00" * 100)  # a single chunk, under PREBUFFER_CHUNKS
+        self.assertEqual(opened, [], "stream opened too early for a sub-threshold message")
+        speaker.stop(wait_for_drain=False)
+        self.assertEqual(opened, [True], "a short message's only chunk(s) never got played at all")
 
 
 class TestVoiceMessageModeRegression(unittest.TestCase):
