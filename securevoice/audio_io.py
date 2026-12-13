@@ -238,7 +238,12 @@ class LiveMicStreamer:
         self._drain_thread.start()
 
     def _run_drain(self) -> None:
-        while not self._stop.is_set():
+        # Keeps draining even after stop() requests a shutdown, until the
+        # queue is actually empty -- see stop()'s docstring for why: the
+        # queue can hold up to LIVE_QUEUE_CHUNKS (1s) of audio the user
+        # just finished speaking, captured but not yet handed to on_chunk
+        # (and therefore not yet sent), right as they hang up.
+        while not self._stop.is_set() or not self._queue.empty():
             try:
                 chunk = self._queue.get(timeout=0.2)
             except queue.Empty:
@@ -256,7 +261,16 @@ class LiveMicStreamer:
                 time.sleep(remaining)
 
     def stop(self) -> None:
-        self._stop.set()
+        """Bug fix: used to set self._stop BEFORE draining the queue, so
+        _run_drain's loop (which only checked self._stop, not whether the
+        queue was actually empty) exited on its very next iteration --
+        silently discarding up to LIVE_QUEUE_CHUNKS (1s) of audio the user
+        had just finished speaking into the mic, captured but not yet
+        handed to on_chunk (and therefore never sent), right as they hang
+        up. Close the input device FIRST (so no new audio is captured),
+        THEN signal stop -- _run_drain (see above) keeps flushing whatever
+        was already queued until it's actually empty before exiting, and
+        join() here waits for that flush to finish before returning."""
         if self._stream is not None:
             try:
                 self._stream.stop()
@@ -264,8 +278,9 @@ class LiveMicStreamer:
             except Exception:
                 pass
             self._stream = None
+        self._stop.set()
         if self._drain_thread is not None:
-            self._drain_thread.join(timeout=1.0)
+            self._drain_thread.join(timeout=2.0)
             self._drain_thread = None
         if self._synthetic_thread is not None:
             self._synthetic_thread.join(timeout=1.0)

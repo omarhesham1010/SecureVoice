@@ -56,6 +56,30 @@ class TestLiveMicStreamer(unittest.TestCase):
             self.assertLess(avg_gap, (CHUNK_MS / 1000.0) * 3,
                              "chunks arrived far slower than the expected cadence")
 
+    def test_stop_flushes_already_captured_chunks_instead_of_dropping_them(self, _have_audio):
+        """Regression: stop() used to set self._stop BEFORE draining the
+        queue, so _run_drain's loop (which only checked self._stop, not
+        whether the queue was actually empty) exited on its very next
+        iteration -- silently discarding up to LIVE_QUEUE_CHUNKS (1s) of
+        audio the user had just finished speaking into the mic, captured
+        but not yet handed to on_chunk (and therefore never sent), right
+        as they hang up. Bypasses start()'s real audio device/queue.put
+        path entirely and drives _run_drain directly against a queue
+        that's already full, which is what a backlog at hangup looks like."""
+        mic = audio_io.LiveMicStreamer()
+        received = []
+        mic._on_chunk = received.append
+        for _ in range(audio_io.LIVE_QUEUE_CHUNKS):
+            mic._queue.put_nowait(os.urandom(CHUNK_BYTES))
+        # Simulates the worst-case timing stop() must survive: the stop
+        # signal lands before _run_drain's loop gets another chance to
+        # run, exactly like a real hangup racing the drain thread.
+        mic._stop.set()
+        mic._run_drain()
+
+        self.assertEqual(len(received), audio_io.LIVE_QUEUE_CHUNKS,
+                          "every already-captured chunk must be flushed out, not dropped, on stop()")
+
 
 @patch("securevoice.audio_io.have_audio_device", return_value=False)
 class TestLiveSpeakerStreamer(unittest.TestCase):
