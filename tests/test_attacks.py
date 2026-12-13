@@ -53,6 +53,32 @@ class TestBruteForce(unittest.TestCase):
         self.assertGreater(extrap["real_des_keyspace"], 10_000)       # the demo keyspace
         self.assertGreater(extrap["single_core_years"], 1000)          # real DES is not feasible on one core
 
+    def test_verify_callback_rejects_a_false_positive_and_keeps_searching(self):
+        """Regression test: the known-plaintext prefix used throughout this
+        project (b"\\x00\\x00", 2 bytes of leading silence) only rules out 1
+        in 65536 wrong keys. Across a 10**WEAK_PIN_DIGITS search, some wrong
+        PIN earlier than the real one matching those same 2 bytes by pure
+        chance is expected a meaningful fraction of the time -- without a
+        way to reject it, the caller would wrongly stop on that false
+        positive instead of the real pin. `verify` must reject it and keep
+        searching until it finds a pin that ALSO passes verification."""
+        real_pin = "0931"
+        block = b"VOICEMSG"
+        ct = DES.new(derive_weak_des_key(real_pin), DES.MODE_ECB).encrypt(block)
+
+        # A verify that only accepts the real pin -- simulates every wrong
+        # candidate whose first 2 bytes happen to coincidentally match
+        # being rejected by a deeper check (e.g. full-message unpad).
+        result = brute_force_weak_pin(ct, known_plaintext_prefix=b"VO", verify=lambda pin: pin == real_pin)
+        self.assertTrue(result.found)
+        self.assertEqual(result.pin, real_pin)
+
+    def test_verify_callback_returning_always_false_means_not_found(self):
+        pin = "0931"
+        ct = DES.new(derive_weak_des_key(pin), DES.MODE_ECB).encrypt(b"VOICEMSG")
+        result = brute_force_weak_pin(ct, known_plaintext_prefix=b"VO", verify=lambda _pin: False)
+        self.assertFalse(result.found)
+
 
 class TestPassiveAnalysis(unittest.TestCase):
     def _write_capture(self, records):
@@ -412,6 +438,49 @@ class TestListenLive(unittest.TestCase):
         self.assertFalse(relay.listen_live)
         relay.listen_live = True
         self.assertTrue(relay.listen_live)  # same object, no reconnect, no new relay instance
+
+
+class TestCaptureFileConcurrentWritesDontCorrupt(unittest.TestCase):
+    """Regression test: _pump() runs once per direction, each on its own
+    thread, and both directions' _log_capture() calls write to the SAME
+    shared capture file. Without a lock, two concurrent write() calls can
+    interleave their bytes -- a buffered text stream's write() is not
+    atomic across threads -- corrupting the JSONL (one line ending up as
+    fragments of two different records glued together). That silently
+    broke the known-plaintext DES-PIN brute force whenever it landed on a
+    corrupted KEYX or CHUNK record: the intermittent "DES brute force just
+    fails sometimes" flake."""
+
+    def test_two_threads_logging_concurrently_produce_valid_jsonl(self):
+        relay = TransparentRelay(0, "127.0.0.1", 0, on_event=lambda *_: None)
+        path = relay._capture_path = tempfile.mktemp(suffix=".jsonl")
+        relay._capture_file = open(path, "a", encoding="utf-8")
+        try:
+            n_per_thread = 200
+
+            def _write_many(direction):
+                for i in range(n_per_thread):
+                    relay._log_capture(direction, {"type": "CHUNK", "seq": i, "ct": "x" * 200})
+
+            t1 = threading.Thread(target=_write_many, args=("a2b",))
+            t2 = threading.Thread(target=_write_many, args=("b2a",))
+            t1.start(); t2.start()
+            t1.join(); t2.join()
+            relay._capture_file.close()
+
+            with open(path, encoding="utf-8") as f:
+                lines = f.readlines()
+            self.assertEqual(len(lines), 2 * n_per_thread, "a write went missing or two writes merged into one line")
+            for line in lines:
+                json.loads(line)  # raises if a line is corrupted/interleaved
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+    def test_two_relays_built_in_the_same_second_get_different_capture_paths(self):
+        relay1 = TransparentRelay(0, "127.0.0.1", 0, on_event=lambda *_: None)
+        relay2 = TransparentRelay(0, "127.0.0.1", 0, on_event=lambda *_: None)
+        self.assertNotEqual(relay1._capture_path, relay2._capture_path)
 
 
 class TestPassiveCapturedItemsList(unittest.TestCase):

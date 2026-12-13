@@ -62,6 +62,7 @@ file becomes the evidence for the "Results" section of the paper:
                         no-op (logged once), never a crypto break this
                         project doesn't actually have.
 """
+import itertools
 import json
 import os
 import socket
@@ -76,6 +77,8 @@ from securevoice.audio_io import save_wav
 from securevoice.config import CAPTURE_DIR
 from securevoice.crypto.kdf import derive_weak_des_key
 from securevoice.net.framing import send_msg, recv_msg, b64d, b64e
+
+_capture_path_counter = itertools.count()
 
 # Leading silence assumption for the live known-plaintext PIN brute force --
 # identical to attacks/passive.decrypt_captured_message's default, since a
@@ -106,7 +109,19 @@ class TransparentRelay:
         self.dropped_count = 0
         self.noise_injected_count = 0
 
-        self._capture_path = os.path.join(CAPTURE_DIR, f"relay_capture_{time.strftime('%Y%m%d_%H%M%S')}.jsonl")
+        # Second-resolution timestamps collide whenever two relays are
+        # constructed within the same wall-clock second (routine in a fast
+        # test suite, or two relay sessions started back-to-back) -- two
+        # instances would then open the SAME capture file in append mode,
+        # mixing one session's KEYX/CHUNK/END records into the other's.
+        # Reading that back groups chunks from two different sessions (two
+        # different aes_keys) into one "message", so decrypt intermittently
+        # fails depending purely on how the wall clock happened to land.
+        # A counter is simpler and more robust than finer time resolution
+        # (still collidable) or a random suffix (theoretically collidable).
+        self._capture_lock = threading.Lock()
+        self._capture_path = os.path.join(
+            CAPTURE_DIR, f"relay_capture_{time.strftime('%Y%m%d_%H%M%S')}_{next(_capture_path_counter)}.jsonl")
         self._capture_file = None
         self._stop = threading.Event()
         self._chunk_counts = {"a2b": 0, "b2a": 0}
@@ -260,7 +275,15 @@ class TransparentRelay:
         if aes_key is not None and des_key is None:
             try:
                 layer1_probe = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
-                result = brute_force_weak_pin(layer1_probe[:DES.block_size], _SILENCE_PREFIX)
+
+                def _verify(pin: str) -> bool:
+                    try:
+                        unpad(DES.new(derive_weak_des_key(pin), DES.MODE_ECB).decrypt(layer1_probe), DES.block_size)
+                        return True
+                    except ValueError:
+                        return False
+
+                result = brute_force_weak_pin(layer1_probe[:DES.block_size], _SILENCE_PREFIX, verify=_verify)
                 if result.found:
                     des_key = derive_weak_des_key(result.pin)
                     self._live_des_key[direction] = des_key
@@ -303,8 +326,18 @@ class TransparentRelay:
 
     def _log_capture(self, direction: str, msg: dict) -> None:
         record = {"t": time.time(), "dir": direction, **msg}
-        self._capture_file.write(json.dumps(record) + "\n")
-        self._capture_file.flush()
+        line = json.dumps(record) + "\n"
+        # _pump runs once per direction, each on its own thread, and both
+        # share this one file object -- without a lock, two concurrent
+        # write() calls can interleave their bytes (a buffered text stream's
+        # write() isn't atomic across threads), corrupting the JSONL: one
+        # line ends up containing fragments of two different records glued
+        # together. That silently broke the known-plaintext DES-PIN brute
+        # force whenever it landed on a corrupted KEYX/CHUNK, which is
+        # exactly the "DES brute force sometimes just fails" flake.
+        with self._capture_lock:
+            self._capture_file.write(line)
+            self._capture_file.flush()
 
     def _track_live_keys(self, direction: str, msg: dict) -> None:
         """Runs on EVERY KEYX regardless of capture_passive, so toggling
@@ -340,7 +373,14 @@ class TransparentRelay:
 
         des_key = self._live_des_key[direction]
         if des_key is None:
-            result = brute_force_weak_pin(layer1[:DES.block_size], _SILENCE_PREFIX)
+            def _verify(pin: str) -> bool:
+                try:
+                    unpad(DES.new(derive_weak_des_key(pin), DES.MODE_ECB).decrypt(layer1), DES.block_size)
+                    return True
+                except ValueError:
+                    return False
+
+            result = brute_force_weak_pin(layer1[:DES.block_size], _SILENCE_PREFIX, verify=_verify)
             if not result.found:
                 return  # this chunk's first block wasn't silence (mid-message); try again next chunk
             des_key = derive_weak_des_key(result.pin)
@@ -383,7 +423,21 @@ class TransparentRelay:
                 cts = [b64d(m["ct"]) for m in chunks]
                 if des_key is None:
                     layer1_first = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(cts[0]), AES.block_size)
-                    result = brute_force_weak_pin(layer1_first[:DES.block_size], _SILENCE_PREFIX)
+
+                    def _verify(pin: str) -> bool:
+                        # Stronger than the 2-byte prefix match: a wrong PIN
+                        # that happens to match those 2 bytes by chance will
+                        # almost certainly fail to unpad EVERY chunk validly.
+                        try:
+                            key = derive_weak_des_key(pin)
+                            for ct in cts:
+                                layer1 = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
+                                unpad(DES.new(key, DES.MODE_ECB).decrypt(layer1), DES.block_size)
+                            return True
+                        except ValueError:
+                            return False
+
+                    result = brute_force_weak_pin(layer1_first[:DES.block_size], _SILENCE_PREFIX, verify=_verify)
                     if result.found:
                         des_key = derive_weak_des_key(result.pin)
                         self._live_des_key[direction] = des_key

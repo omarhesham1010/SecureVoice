@@ -198,7 +198,24 @@ def decrypt_captured_message(capture_path: str, direction: str,
     try:
         des_layer_first = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(chunk_cts[0]), AES.block_size)
         first_des_block = des_layer_first[:DES.block_size]
-        pin_result = brute_force_weak_pin(first_des_block, pin_known_plaintext_prefix)
+
+        def _verify(pin: str) -> bool:
+            # The known-plaintext prefix is only 2 bytes, so a WRONG pin
+            # earlier in the search matching it by pure chance (~1/65536
+            # per wrong key) is expected to happen occasionally, not a bug.
+            # Confirm the candidate actually unpads every chunk validly
+            # before accepting it, instead of accepting the first 2-byte
+            # coincidence and failing the whole decrypt.
+            try:
+                key = derive_weak_des_key(pin)
+                for ct in chunk_cts:
+                    layer1 = unpad(AES.new(aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
+                    unpad(DES.new(key, DES.MODE_ECB).decrypt(layer1), DES.block_size)
+                return True
+            except ValueError:
+                return False
+
+        pin_result = brute_force_weak_pin(first_des_block, pin_known_plaintext_prefix, verify=_verify)
         if not pin_result.found:
             return None
         des_key = derive_weak_des_key(pin_result.pin)
@@ -275,7 +292,19 @@ def list_capture_items(path: str, pin_known_plaintext_prefix: bytes = b"\x00\x00
                 try:
                     if des_key[d] is None:
                         layer1_first = unpad(AES.new(aes_key[d], AES.MODE_ECB).decrypt(cts[0]), AES.block_size)
-                        res = brute_force_weak_pin(layer1_first[:DES.block_size], pin_known_plaintext_prefix)
+
+                        def _verify(pin: str, _aes_key=aes_key[d], _cts=cts) -> bool:
+                            try:
+                                key = derive_weak_des_key(pin)
+                                for ct in _cts:
+                                    layer1 = unpad(AES.new(_aes_key, AES.MODE_ECB).decrypt(ct), AES.block_size)
+                                    unpad(DES.new(key, DES.MODE_ECB).decrypt(layer1), DES.block_size)
+                                return True
+                            except ValueError:
+                                return False
+
+                        res = brute_force_weak_pin(layer1_first[:DES.block_size], pin_known_plaintext_prefix,
+                                                    verify=_verify)
                         if res.found:
                             des_key[d] = derive_weak_des_key(res.pin)
                     if des_key[d] is not None:

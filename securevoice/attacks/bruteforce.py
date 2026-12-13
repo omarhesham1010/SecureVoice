@@ -41,11 +41,24 @@ class BruteForceResult:
 
 
 def brute_force_weak_pin(ciphertext_block: bytes, known_plaintext_prefix: bytes,
-                          max_pin: int = WEAK_PIN_SPACE) -> BruteForceResult:
+                          max_pin: int = WEAK_PIN_SPACE, verify=None) -> BruteForceResult:
     """Tries every PIN "0000".."9999" (or however many digits are
     configured), decrypting `ciphertext_block` (one raw DES-ECB block, 8
     bytes) with the PIN-derived key and checking whether the result starts
-    with `known_plaintext_prefix`. Returns as soon as it finds a match."""
+    with `known_plaintext_prefix`. Returns as soon as it finds a match.
+
+    `known_plaintext_prefix` is deliberately short (2 bytes of leading
+    silence elsewhere in this project) -- but 2 bytes only rules out 1 in
+    65536 wrong keys, so across a 10**WEAK_PIN_DIGITS search it is
+    genuinely expected, not a bug, that some WRONG pin earlier in the
+    search also happens to produce those same 2 bytes by pure chance (with
+    WEAK_PIN_DIGITS=4 and the real PIN landing around the middle of the
+    space, roughly a 1-in-13 chance per run). Pass `verify` -- a
+    `pin -> bool` callback that actually decrypts the real ciphertext and
+    checks it comes out valid -- to reject that kind of false positive and
+    keep searching instead of returning it as if it were correct. Without
+    `verify`, a caller that only has 2 bytes of real confidence in the
+    result should treat `found=True` as "a candidate", not a certainty."""
     start = time.perf_counter()
     attempts = 0
     for i in range(max_pin):
@@ -57,6 +70,8 @@ def brute_force_weak_pin(ciphertext_block: bytes, known_plaintext_prefix: bytes,
         except ValueError:
             continue
         if candidate.startswith(known_plaintext_prefix):
+            if verify is not None and not verify(pin):
+                continue  # 2-byte prefix matched by chance; keep searching
             elapsed = time.perf_counter() - start
             return BruteForceResult(True, pin, attempts, elapsed, attempts / max(elapsed, 1e-9))
     elapsed = time.perf_counter() - start
