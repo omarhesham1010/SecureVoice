@@ -763,17 +763,36 @@ class SecureVoiceApp(tk.Tk):
             ttk.Label(parent, text=text, foreground=self.accent, font=("Segoe UI", 9, "bold")).grid(
                 row=row, column=0, columnspan=3, sticky="w", pady=(10 if row else 0, 2))
 
+        # -- 0. Review mode ----------------------------------------------------
+        _section_header(self.active_opts, 0, "✋  How intercepted messages get handled")
+        self.hold_mode_var = tk.StringVar(value="automatic")
+        mode_row = ttk.Frame(self.active_opts)
+        mode_row.grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        ttk.Radiobutton(mode_row, text="Automatic (follow the substitution rules below)",
+                         variable=self.hold_mode_var, value="automatic",
+                         command=self._on_hold_mode_change).pack(side="left", padx=(0, 16))
+        ttk.Radiobutton(mode_row, text="Hold every message for my manual review",
+                         variable=self.hold_mode_var, value="hold",
+                         command=self._on_hold_mode_change).pack(side="left")
+        ttk.Label(self.active_opts,
+                  text="Hold mode: nothing reaches the real receiver until you decide -- each intercepted "
+                       "message shows up below as a HELD bubble you can listen to at your leisure, then "
+                       "either let through or substitute right there. Automatic mode uses whatever the "
+                       "'Substitute what the receiver hears' rules below say, with no pause.",
+                  foreground=GREY, wraplength=760, justify="left").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
         # -- 1. Listen -------------------------------------------------------
-        _section_header(self.active_opts, 0,
+        _section_header(self.active_opts, 3,
                          "\U0001F3A7  Listen -- every intercepted message, both directions")
         ttk.Label(self.active_opts,
                   text="Same chat view as the Sender/Receiver windows -- always fully decrypted here. Each "
                        "bubble has its own 'Before decrypt' (raw ciphertext) and 'After decrypt' (real audio) "
                        "buttons.",
                   foreground=GREY, wraplength=760, justify="left").grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6))
+            row=4, column=0, columnspan=3, sticky="w", pady=(0, 6))
         active_list_row = ttk.Frame(self.active_opts)
-        active_list_row.grid(row=2, column=0, columnspan=3, sticky="we")
+        active_list_row.grid(row=5, column=0, columnspan=3, sticky="we")
         active_chat_outer = tk.Frame(active_list_row, bg=PANEL_BG)
         active_chat_outer.pack(side="left", fill="both", expand=True)
         self.active_chat_canvas = tk.Canvas(active_chat_outer, background=PANEL_BG, highlightthickness=0, height=220)
@@ -794,10 +813,10 @@ class SecureVoiceApp(tk.Tk):
         ttk.Button(active_btns, text="Refresh", command=self._refresh_active_items).pack(fill="x")
 
         # -- 2. Substitute what the receiver gets -----------------------------
-        _section_header(self.active_opts, 3, "\U0001F501  Substitute what the receiver hears")
+        _section_header(self.active_opts, 6, "\U0001F501  Substitute what the receiver hears (automatic mode)")
 
         once_row = ttk.Frame(self.active_opts)
-        once_row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        once_row.grid(row=7, column=0, columnspan=3, sticky="w", pady=(0, 2))
         ttk.Label(once_row, text="Next message only:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self.substitute_once_var = tk.BooleanVar(value=False)
         ttk.Button(once_row, text="Let it through",
@@ -812,7 +831,7 @@ class SecureVoiceApp(tk.Tk):
         self._record_once_path: str | None = None
 
         preview_row = ttk.Frame(self.active_opts)
-        preview_row.grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        preview_row.grid(row=8, column=0, columnspan=3, sticky="w", pady=(2, 2))
         self.record_once_status_var = tk.StringVar(value="")
         ttk.Label(preview_row, textvariable=self.record_once_status_var, foreground=GREY).pack(
             side="left", padx=(0, 8))
@@ -834,14 +853,14 @@ class SecureVoiceApp(tk.Tk):
                        "or mutes the relay itself: messages already flowing through keep arriving and keep "
                        "showing up in the chat above exactly as normal.",
                   foreground=GREY, wraplength=760, justify="left").grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(0, 8))
+            row=9, column=0, columnspan=3, sticky="w", pady=(0, 8))
 
         self.substitute_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(self.active_opts,
                          text="Always replace every intercepted message with a .wav file (until unchecked)",
-                         variable=self.substitute_var).grid(row=6, column=0, columnspan=3, sticky="w", pady=2)
+                         variable=self.substitute_var).grid(row=10, column=0, columnspan=3, sticky="w", pady=2)
         sticky_row = ttk.Frame(self.active_opts)
-        sticky_row.grid(row=7, column=0, columnspan=3, sticky="w", padx=(20, 0), pady=(0, 2))
+        sticky_row.grid(row=11, column=0, columnspan=3, sticky="w", padx=(20, 0), pady=(0, 2))
         self.substitute_path_var = tk.StringVar(value="(no file chosen)")
         ttk.Label(sticky_row, textvariable=self.substitute_path_var, foreground=GREY, width=28).pack(side="left")
         ttk.Button(sticky_row, text="Choose .wav …",
@@ -857,7 +876,7 @@ class SecureVoiceApp(tk.Tk):
                   text="This checkbox is independent of the buttons above it -- it keeps substituting every "
                        "message (any received/*.wav, or your own) until you untick it.",
                   foreground=GREY, wraplength=760, justify="left").grid(
-            row=8, column=0, columnspan=3, sticky="w", pady=(0, 4))
+            row=12, column=0, columnspan=3, sticky="w", pady=(0, 4))
         self._active_item_rows: list[dict] = []   # parallel to active_items_list rows
         self._on_relay_type_change()
 
@@ -1153,6 +1172,7 @@ class SecureVoiceApp(tk.Tk):
             r.replay_delay = float(self.replay_delay_var.get())
             r.drop_every_nth = int(self.drop_n_var.get()) if self.drop_var.get() else 0
         if hasattr(r, "substitute_path"):    # ActiveKeySubRelay
+            r.hold_mode = self.hold_mode_var.get() == "hold"
             # Never clobber a one-shot substitution a choice (a)/(b)/(c)
             # button just armed -- those set substitute_once=True right
             # after calling substitute_var.set(False) (to keep the sticky
@@ -1457,6 +1477,7 @@ class SecureVoiceApp(tk.Tk):
         self._set_status("connected")
         self._update_call_mode_lock()
         self._live_chunk_seen = False
+        self._live_chunk_times: list[float] = []
         # Flexibility fix: always register BOTH callbacks, regardless of
         # the LOCAL call_mode_var -- the receiver can't know in advance
         # which way the peer will choose to send on any given turn (that
@@ -1491,23 +1512,39 @@ class SecureVoiceApp(tk.Tk):
     def _on_message_received(self, pcm: bytes) -> None:
         with self._live_audio_lock:
             already_played_live = self._live_chunk_seen
+            chunk_times = self._live_chunk_times
             self._live_chunk_seen = False
+            self._live_chunk_times = []
             if already_played_live:
-                # This "message" was actually a live call (or the peer was
-                # in live mode when they sent it) -- every chunk was already
-                # pushed to the speaker and played the instant it arrived,
-                # so playing the reassembled full buffer again would be an
-                # audible echo of what was just heard live. Stop/reset the
-                # speaker for whatever comes next on this same connection,
-                # but skip the save (and the save keeps _live_recv_buf's
-                # own flush on disconnect from double-saving the same audio).
+                # This message's chunks were already pushed to the speaker
+                # and played the instant each one arrived, so playing the
+                # reassembled full buffer again would be an audible echo of
+                # what was just heard live. Stop/reset the speaker for
+                # whatever comes next on this same connection, but skip the
+                # save (and the save keeps _live_recv_buf's own flush on
+                # disconnect from double-saving the same audio).
                 self._stop_live_speaker(save_history=False)
-        prefix = "livecall" if already_played_live else "received"
+        # The wire protocol has no separate framing for "live call" vs
+        # "push-to-talk message" -- every chunk of EITHER kind arrives
+        # through the exact same on_live_chunk path, so already_played_live
+        # alone can't tell them apart (it was always True, mislabeling every
+        # ordinary voice message as a live call). What genuinely differs is
+        # the real-time spacing between chunks: a real live call streams
+        # chunks ~CHUNK_MS apart as the mic captures them, while a
+        # push-to-talk message was recorded first and its chunks all land
+        # within a few ms of each other regardless of network speed.
+        was_real_live_call = False
+        if already_played_live and len(chunk_times) >= 2:
+            span = chunk_times[-1] - chunk_times[0]
+            avg_gap_ms = span * 1000 / (len(chunk_times) - 1)
+            was_real_live_call = avg_gap_ms > CHUNK_MS * 0.5
+        prefix = "livecall" if was_real_live_call else "received"
         path = os.path.join(RECEIVED_DIR, f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.wav")
         audio_io.save_wav(path, pcm)
         if already_played_live:
-            self.log("INFO", f"received a live-streamed message ({len(pcm)} bytes) -> saved to {path} "
-                              f"(already played live as it arrived)")
+            kind = "live call" if was_real_live_call else "voice message"
+            self.log("INFO", f"received a {kind} ({len(pcm)} bytes) -> saved to {path} "
+                              f"(already played live, chunk by chunk, as it arrived)")
         else:
             self.log("INFO", f"received a voice message ({len(pcm)} bytes) -> saved to {path}, playing...")
             audio_io.play_pcm(pcm)
@@ -1518,6 +1555,7 @@ class SecureVoiceApp(tk.Tk):
             if self.link is not link:
                 return
             self._live_chunk_seen = True
+            self._live_chunk_times.append(time.time())
             if self._live_speaker is None:
                 self._live_speaker = audio_io.LiveSpeakerStreamer()
                 self._live_speaker.start()
@@ -1952,7 +1990,7 @@ class SecureVoiceApp(tk.Tk):
         items = []
         if r is not None and hasattr(r, "list_items") and hasattr(r, "intercepted_count"):
             items = r.list_items()
-        sig = tuple(it["id"] for it in items)
+        sig = tuple((it["id"], it.get("held", False)) for it in items)
         if not force and sig == getattr(self, "_active_sig", None):
             return
         self._active_sig = sig
@@ -1975,8 +2013,9 @@ class SecureVoiceApp(tk.Tk):
         so both a 'before decrypt' and an 'after decrypt' playback button
         are offered on every bubble."""
         is_a2b = it["label"] == "A->B"
-        bubble_bg = "#2B7A3D" if is_a2b else "#3A3F4B"
-        bubble_fg = "#E8F5E9" if is_a2b else "#E6E6E6"
+        is_held = bool(it.get("held"))
+        bubble_bg = "#8A6D1D" if is_held else ("#2B7A3D" if is_a2b else "#3A3F4B")
+        bubble_fg = "#FFF6DC" if is_held else ("#E8F5E9" if is_a2b else "#E6E6E6")
         who = "Sender → Receiver" if is_a2b else "Receiver → Sender"
 
         out_row = tk.Frame(self.active_chat_content, bg=PANEL_BG)
@@ -1986,16 +2025,25 @@ class SecureVoiceApp(tk.Tk):
 
         tk.Label(bubble, text=f"{who}  ·  #{it['id']}", bg=bubble_bg, fg=bubble_fg,
                  font=("Segoe UI", 8, "bold")).pack(anchor="w")
-        tk.Label(bubble, text="\U0001F3A4  voice message (fully decrypted)", bg=bubble_bg, fg=bubble_fg,
-                 font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 4))
+        status_text = "✋  HELD -- waiting for your decision" if is_held else "\U0001F3A4  voice message (fully decrypted)"
+        tk.Label(bubble, text=status_text, bg=bubble_bg, fg=bubble_fg,
+                 font=("Segoe UI", 10, "bold" if is_held else "normal")).pack(anchor="w", pady=(2, 4))
         btn_row = tk.Frame(bubble, bg=bubble_bg)
         btn_row.pack(anchor="w")
-        tk.Button(btn_row, text="\U0001F507 Before decrypt", command=lambda i=it["id"]: self._play_active_item_before_decrypt(i),
-                  bg=bubble_bg, fg=bubble_fg, activebackground=bubble_bg, activeforeground=bubble_fg,
-                  relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left")
-        tk.Button(btn_row, text="▶ After decrypt", command=lambda i=it["id"]: self._play_active_item(i),
-                  bg=bubble_bg, fg=bubble_fg, activebackground=bubble_bg, activeforeground=bubble_fg,
-                  relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(8, 0))
+
+        def _mkbtn(parent, text, command):
+            tk.Button(parent, text=text, command=command, bg=bubble_bg, fg=bubble_fg,
+                      activebackground=bubble_bg, activeforeground=bubble_fg,
+                      relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+
+        _mkbtn(btn_row, "\U0001F507 Before decrypt", lambda i=it["id"]: self._play_active_item_before_decrypt(i))
+        _mkbtn(btn_row, "▶ After decrypt", lambda i=it["id"]: self._play_active_item(i))
+
+        if is_held:
+            hold_btn_row = tk.Frame(bubble, bg=bubble_bg)
+            hold_btn_row.pack(anchor="w", pady=(6, 0))
+            _mkbtn(hold_btn_row, "✓ Let it through", lambda i=it["id"]: self._resolve_held_item(i, "through"))
+            _mkbtn(hold_btn_row, "\U0001F501 Substitute with…", lambda i=it["id"]: self._resolve_held_item(i, "substitute"))
 
     def _play_active_item(self, item_id: int) -> None:
         r = self.relay
@@ -2012,6 +2060,34 @@ class SecureVoiceApp(tk.Tk):
         if r.play_item_before_decrypt(item_id):
             self.log("WARNING", f"ACTIVE ATTACK: operator listened to the RAW CIPHERTEXT of intercepted "
                                  f"item #{item_id} (before decrypt)")
+
+    def _on_hold_mode_change(self) -> None:
+        self._sync_relay_options()
+        if self.hold_mode_var.get() == "hold":
+            self.log("WARNING", "ACTIVE ATTACK: switched to HOLD mode -- every intercepted message will "
+                                 "now wait for your decision before it's forwarded")
+        else:
+            self.log("INFO", "ACTIVE ATTACK: switched to automatic mode -- the substitution rules below apply")
+
+    def _resolve_held_item(self, item_id: int, action: str) -> None:
+        """Called from a HELD bubble's own buttons -- the relay thread that
+        intercepted this specific message is blocked waiting on exactly
+        this decision (see ActiveKeySubRelay._hold_for_review), so nothing
+        else needs to happen here besides telling it what to do."""
+        r = self.relay
+        if r is None or not hasattr(r, "resolve_held_item"):
+            return
+        path = None
+        if action == "substitute":
+            path = filedialog.askopenfilename(
+                title="Choose what the receiver gets instead", initialdir=RECEIVED_DIR,
+                filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")])
+            if not path:
+                return  # operator backed out -- leave it held, decide later
+        if r.resolve_held_item(item_id, action, path):
+            self.log("WARNING", f"ACTIVE ATTACK: message #{item_id} "
+                                 f"{'substituted with ' + path if action == 'substitute' else 'let through unmodified'}")
+            self._refresh_active_items()
 
     def _substitute_choice_passthrough(self) -> None:
         r = self.relay
