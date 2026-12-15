@@ -582,27 +582,57 @@ class SecureVoiceApp(tk.Tk):
         tk.Label(step0, textvariable=self.wifi_status_var, font=("Consolas", 9),
                  bg=PANEL_BG, fg=GREY).grid(row=1, column=1, columnspan=3, sticky="w")
 
+        # Pick a target network BEFORE running the simulation/attack below --
+        # scan once here (Windows: netsh: Linux: airodump-ng monitor-mode
+        # scan, same _run_wifi_scan() either way) and every button further
+        # down (offline simulation, dictionary attack, and the real WPA
+        # attack section) refers to the SAME selection via wifi_target_var.
+        net_pick_row = ttk.Frame(step0)
+        net_pick_row.grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 2))
+        ttk.Label(net_pick_row, text="Target network:").pack(side="left")
+        if platform.system() != "Windows":
+            ttk.Label(net_pick_row, text="iface:").pack(side="left", padx=(10, 2))
+            self.wifi_iface_var = tk.StringVar(value="wlan0")
+            ttk.Entry(net_pick_row, textvariable=self.wifi_iface_var, width=10).pack(side="left", padx=(0, 10))
+        else:
+            # the Windows scan goes through netsh, which doesn't take an
+            # interface name the way airmon-ng/airodump-ng do -- this field
+            # would just be dead, confusing UI on Windows, so skip it.
+            self.wifi_iface_var = tk.StringVar(value="wlan0")
+        self.wifi_scan_btn = ttk.Button(net_pick_row, text="\U0001F50D Scan networks",
+                                         command=self._run_wifi_scan)
+        self.wifi_scan_btn.pack(side="left", padx=(10, 10))
+        self.wifi_target_var = tk.StringVar()
+        self.wifi_target_combo = ttk.Combobox(net_pick_row, textvariable=self.wifi_target_var,
+                                               state="disabled", width=46)
+        self.wifi_target_combo.pack(side="left")
+        ttk.Label(step0, text="(picks the network the simulation/attack below treats as the target -- "
+                               "the offline simulation and dictionary attack still compare against the "
+                               "masked password below, they don't need a real handshake)",
+                  foreground=GREY, wraplength=820, justify="left").grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(0, 4))
+
         # Live-discussion case: the committee makes up an actual WORD on the
         # spot, not a digit string -- the numeric search above can never
         # find that. The network "owner" laptop types it here (masked, so it
         # never shows on screen) right before the attacker side runs the
         # dictionary+rules attack against it (attacks/dictionary_bruteforce.py).
         ttk.Label(step0, text="Target password set by the \"owner\" (masked):").grid(
-            row=4, column=0, sticky="w", pady=(8, 2))
+            row=6, column=0, sticky="w", pady=(8, 2))
         self.wifi_dict_target_var = tk.StringVar(value=WIFI_PASSWORD)
         ttk.Entry(step0, textvariable=self.wifi_dict_target_var, show="*", width=24).grid(
-            row=4, column=1, sticky="w", pady=(8, 2))
+            row=6, column=1, sticky="w", pady=(8, 2))
         self.wifi_dict_btn = ttk.Button(step0, text="\U0001F5A5  Run dictionary attack (word password)",
                                          command=self._run_dictionary_bruteforce)
-        self.wifi_dict_btn.grid(row=5, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
+        self.wifi_dict_btn.grid(row=7, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
         self.wifi_dict_stop_btn = ttk.Button(step0, text="Stop", command=self._stop_dictionary_bruteforce)
-        self.wifi_dict_stop_btn.grid(row=5, column=1, sticky="w", pady=(2, 2))
+        self.wifi_dict_stop_btn.grid(row=7, column=1, sticky="w", pady=(2, 2))
         self.wifi_dict_stop_btn.state(["disabled"])
         self.wifi_dict_progress = ttk.Progressbar(step0, orient="horizontal", length=260, mode="determinate")
-        self.wifi_dict_progress.grid(row=5, column=2, sticky="w", padx=(10, 0), pady=(2, 2))
+        self.wifi_dict_progress.grid(row=7, column=2, sticky="w", padx=(10, 0), pady=(2, 2))
         self.wifi_dict_status_var = tk.StringVar(value="dictionary attack pending")
         tk.Label(step0, textvariable=self.wifi_dict_status_var, font=("Consolas", 9),
-                 bg=PANEL_BG, fg=GREY).grid(row=6, column=0, columnspan=4, sticky="w")
+                 bg=PANEL_BG, fg=GREY).grid(row=8, column=0, columnspan=4, sticky="w")
         ttk.Label(step0, text="Real cracking tools (hashcat/John) don't brute-force literal multi-million-"
                                "line files either -- they keep the base wordlist small and apply fast "
                                "mutation rules (case, leet-speak, digit/year/symbol suffixes, two-word and "
@@ -610,51 +640,32 @@ class SecureVoiceApp(tk.Tk):
                                "with MSA/CS401-specific terms and every name-pair combination tried FIRST -- "
                                "full scan of the low tens of millions of derived candidates in a few seconds.",
                   foreground=GREY, wraplength=820, justify="left").grid(
-            row=7, column=0, columnspan=4, sticky="w", pady=(4, 0))
+            row=9, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
         self.wifi_dict_extended_btn = ttk.Button(
             step0, text="\U0001F9E9  Run extended search (John-the-Ripper scale, may take minutes)",
             command=self._run_extended_dictionary_bruteforce)
-        self.wifi_dict_extended_btn.grid(row=8, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
+        self.wifi_dict_extended_btn.grid(row=10, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
         self.wifi_dict_extended_status_var = tk.StringVar(value="")
         tk.Label(step0, textvariable=self.wifi_dict_extended_status_var, font=("Consolas", 9),
-                 bg=PANEL_BG, fg=GREY).grid(row=9, column=0, columnspan=4, sticky="w")
+                 bg=PANEL_BG, fg=GREY).grid(row=11, column=0, columnspan=4, sticky="w")
         ttk.Label(step0, text="If the fast scan above doesn't find it: scales the SAME rule-based approach "
                                "toward billions of candidates, streamed (never held fully in memory) -- the "
                                "honest alternative to a true exhaustive ASCII search, which for an 8-10 "
                                "character password would take centuries even on a fast machine (95^8 ≈ "
                                "6.6 quadrillion combinations). Runs in the background; Stop above cancels it too.",
                   foreground=GREY, wraplength=820, justify="left").grid(
-            row=10, column=0, columnspan=4, sticky="w", pady=(0, 4))
+            row=12, column=0, columnspan=4, sticky="w", pady=(0, 4))
 
         # -- Real WPA attack (Linux + aircrack-ng; needs a monitor-mode adapter)
         real_row0 = ttk.Frame(step0)
-        real_row0.grid(row=11, column=0, columnspan=4, sticky="w", pady=(12, 2))
-        ttk.Label(real_row0, text="REAL WPA handshake attack -- Scan works on Windows too; "
+        real_row0.grid(row=13, column=0, columnspan=4, sticky="w", pady=(12, 2))
+        ttk.Label(real_row0, text="REAL WPA handshake attack (uses the \"Target network\" picked above) -- "
                                    "Capture/Disrupt/Crack need Linux/Kali + aircrack-ng:",
                   foreground=self.accent, font=("Segoe UI", 9, "bold")).pack(side="left")
 
-        real_row1 = ttk.Frame(step0)
-        real_row1.grid(row=12, column=0, columnspan=4, sticky="w", pady=(2, 2))
-        if platform.system() != "Windows":
-            ttk.Label(real_row1, text="Wi-Fi iface:").pack(side="left")
-            self.wifi_iface_var = tk.StringVar(value="wlan0")
-            ttk.Entry(real_row1, textvariable=self.wifi_iface_var, width=10).pack(side="left", padx=(4, 10))
-        else:
-            # the Windows scan goes through netsh, which doesn't take an
-            # interface name the way airmon-ng/airodump-ng do -- this field
-            # would just be dead, confusing UI on Windows, so skip it.
-            self.wifi_iface_var = tk.StringVar(value="wlan0")
-        self.wifi_scan_btn = ttk.Button(real_row1, text="\U0001F50D Scan networks",
-                                         command=self._run_wifi_scan)
-        self.wifi_scan_btn.pack(side="left", padx=(0, 10))
-        self.wifi_target_var = tk.StringVar()
-        self.wifi_target_combo = ttk.Combobox(real_row1, textvariable=self.wifi_target_var,
-                                               state="disabled", width=46)
-        self.wifi_target_combo.pack(side="left")
-
         real_row2 = ttk.Frame(step0)
-        real_row2.grid(row=13, column=0, columnspan=4, sticky="w", pady=(2, 2))
+        real_row2.grid(row=14, column=0, columnspan=4, sticky="w", pady=(2, 2))
         ttk.Label(real_row2, text="Candidates:").pack(side="left")
         self.wifi_tier_var = tk.StringVar(value=real_wifi.TIER_PRIORITY)
         ttk.Combobox(real_row2, textvariable=self.wifi_tier_var, values=list(real_wifi.WIFI_TIERS),
@@ -668,7 +679,7 @@ class SecureVoiceApp(tk.Tk):
         self.wifi_crackreal_btn.state(["disabled"])
 
         real_row3 = ttk.Frame(step0)
-        real_row3.grid(row=14, column=0, columnspan=4, sticky="w", pady=(4, 2))
+        real_row3.grid(row=15, column=0, columnspan=4, sticky="w", pady=(4, 2))
         self.wifi_deauth_btn = ttk.Button(real_row3, text="\U0001F4A5  Disrupt network (deauth clients)",
                                            command=self._run_wifi_deauth)
         self.wifi_deauth_btn.pack(side="left", padx=(0, 10))
@@ -679,21 +690,21 @@ class SecureVoiceApp(tk.Tk):
             value="real attack: not started (needs Linux + monitor-mode adapter)")
         tk.Label(step0, textvariable=self.wifi_real_status_var, font=("Consolas", 9),
                  bg=PANEL_BG, fg=GREY, wraplength=820, justify="left").grid(
-            row=15, column=0, columnspan=4, sticky="w", pady=(4, 0))
+            row=16, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
         self.wifi_discover_btn = ttk.Button(step0, text="\U0001F4E1  Discover devices on network",
                                              command=self._run_discovery)
-        self.wifi_discover_btn.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
+        self.wifi_discover_btn.grid(row=4, column=0, sticky="w", padx=(0, 10), pady=(2, 2))
         self.wifi_discover_btn.state(["disabled"])
         self.wifi_peers_var = tk.StringVar()
         self.wifi_peers_combo = ttk.Combobox(step0, textvariable=self.wifi_peers_var, state="disabled", width=24)
-        self.wifi_peers_combo.grid(row=2, column=1, sticky="w")
+        self.wifi_peers_combo.grid(row=4, column=1, sticky="w")
         self.wifi_peers_combo.bind("<<ComboboxSelected>>", self._on_peer_selected)
 
         ttk.Label(step0, text="The simulation compares eight-digit guesses locally. Use Windows Wi-Fi "
                                "settings to connect to the demo network with its known password.",
                   foreground=GREY, wraplength=820, justify="left").grid(
-            row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+            row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
         top = self._collapsible(self.mitm_tab, "Relay network settings", padding=10)
         ttk.Label(top, text="Listen on port (Sender connects here):").grid(row=0, column=0, sticky="w", **pad)
