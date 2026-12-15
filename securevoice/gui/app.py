@@ -630,14 +630,21 @@ class SecureVoiceApp(tk.Tk):
         # -- Real WPA attack (Linux + aircrack-ng; needs a monitor-mode adapter)
         real_row0 = ttk.Frame(step0)
         real_row0.grid(row=11, column=0, columnspan=4, sticky="w", pady=(12, 2))
-        ttk.Label(real_row0, text="REAL WPA handshake attack (Linux/Kali + aircrack-ng required):",
+        ttk.Label(real_row0, text="REAL WPA handshake attack -- Scan works on Windows too; "
+                                   "Capture/Disrupt/Crack need Linux/Kali + aircrack-ng:",
                   foreground=self.accent, font=("Segoe UI", 9, "bold")).pack(side="left")
 
         real_row1 = ttk.Frame(step0)
         real_row1.grid(row=12, column=0, columnspan=4, sticky="w", pady=(2, 2))
-        ttk.Label(real_row1, text="Wi-Fi iface:").pack(side="left")
-        self.wifi_iface_var = tk.StringVar(value="wlan0")
-        ttk.Entry(real_row1, textvariable=self.wifi_iface_var, width=10).pack(side="left", padx=(4, 10))
+        if platform.system() != "Windows":
+            ttk.Label(real_row1, text="Wi-Fi iface:").pack(side="left")
+            self.wifi_iface_var = tk.StringVar(value="wlan0")
+            ttk.Entry(real_row1, textvariable=self.wifi_iface_var, width=10).pack(side="left", padx=(4, 10))
+        else:
+            # the Windows scan goes through netsh, which doesn't take an
+            # interface name the way airmon-ng/airodump-ng do -- this field
+            # would just be dead, confusing UI on Windows, so skip it.
+            self.wifi_iface_var = tk.StringVar(value="wlan0")
         self.wifi_scan_btn = ttk.Button(real_row1, text="\U0001F50D Scan networks",
                                          command=self._run_wifi_scan)
         self.wifi_scan_btn.pack(side="left", padx=(0, 10))
