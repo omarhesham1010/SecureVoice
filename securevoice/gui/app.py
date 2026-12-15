@@ -119,7 +119,7 @@ class SecureVoiceApp(tk.Tk):
         style.configure("SubHeader.TLabel", background=HEADER_BG, foreground=GREY, font=("Segoe UI", 9))
         style.configure("Card.TLabelframe.Label", foreground=accent, font=("Segoe UI", 10, "bold"))
 
-        style.configure("TButton", background=CONTROL_BG, padding=(10, 5))
+        style.configure("TButton", background=CONTROL_BG, padding=(14, 7))
         style.map("TButton", background=[("disabled", PANEL_BG), ("pressed", accent_bg), ("active", HOVER_BG)],
                   foreground=[("disabled", DISABLED)], bordercolor=[("focus", accent)])
         style.configure("Accent.TButton", background=accent_bg, font=("Segoe UI", 10, "bold"))
@@ -137,7 +137,7 @@ class SecureVoiceApp(tk.Tk):
                       foreground=[("disabled", DISABLED)],
                       indicatorbackground=[("disabled", PANEL_BG), ("selected", accent_bg)])
 
-        style.configure("TNotebook.Tab", background=CONTROL_BG, foreground=GREY, padding=(14, 7))
+        style.configure("TNotebook.Tab", background=CONTROL_BG, foreground=GREY, padding=(18, 9))
         style.map("TNotebook.Tab", background=[("selected", accent_bg), ("active", HOVER_BG)],
                   foreground=[("selected", TEXT), ("active", TEXT)])
         style.configure("Vertical.TScrollbar", background=CONTROL_BG)
@@ -180,13 +180,13 @@ class SecureVoiceApp(tk.Tk):
         header.pack(fill="x")
         arrow_var = tk.StringVar(value="▾" if start_open else "▸")
         arrow_lbl = tk.Label(header, textvariable=arrow_var, bg=HEADER_BG, fg=self.accent,
-                              font=("Segoe UI", 10, "bold"), padx=8, pady=5)
+                              font=("Segoe UI", 10, "bold"), padx=10, pady=8)
         arrow_lbl.pack(side="left")
         title_lbl = tk.Label(header, text=title, bg=HEADER_BG, fg=self.accent,
-                              font=("Segoe UI", 10, "bold"), pady=5, anchor="w")
+                              font=("Segoe UI", 10, "bold"), pady=8, anchor="w")
         title_lbl.pack(side="left", fill="x", expand=True)
 
-        body = ttk.Frame(inner, padding=padding)
+        body = ttk.Frame(inner, padding=padding + 4)  # a bit more breathing room than callers ask for
         state = {"open": False}
 
         def set_open(open_now):
@@ -213,7 +213,7 @@ class SecureVoiceApp(tk.Tk):
 
     # ------------------------------------------------------------------ header
     def _build_header(self, default_role):
-        header = ttk.Frame(self, style="Header.TFrame", padding=(16, 10))
+        header = ttk.Frame(self, style="Header.TFrame", padding=(20, 14))
         header.pack(fill="x")
         ttk.Label(header, text="\U0001F512 SecureVoice", style="Header.TLabel").pack(side="left")
         ttk.Label(header, text="  DES → AES-256 → HMAC-SHA256   |   RSA-2048 key exchange   |   CS401 course project",
@@ -223,7 +223,7 @@ class SecureVoiceApp(tk.Tk):
         right.pack(side="right")
         self.chip_var = tk.StringVar(value="checkpoint: idle")
         self.chip = tk.Label(right, textvariable=self.chip_var, font=("Segoe UI", 10, "bold"),
-                              bg=CONTROL_BG, fg=GREY, padx=12, pady=4, bd=0)
+                              bg=CONTROL_BG, fg=GREY, padx=14, pady=6, bd=0)
         self.chip.pack(side="right")
 
         update_frame = ttk.Frame(right, style="Header.TFrame")
