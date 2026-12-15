@@ -9,6 +9,7 @@ bullets. A fourth tab is a small sandbox for the five bonus classical
 ciphers (securevoice/crypto/classical.py), independent of any role.
 """
 import os
+import platform
 import re
 import subprocess
 from collections import deque
@@ -20,7 +21,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from securevoice import audio_io
 from securevoice.attacks import bruteforce, passive as passive_mod
-from securevoice.attacks import real_wifi
+from securevoice.attacks import real_wifi, windows_wifi
 from securevoice.config import (
     CAPTURE_DIR, CHUNK_MS, MAX_MESSAGE_SECONDS, MODE_HARDENED, MODE_INSECURE, PORT, RECEIVED_DIR,
     SENT_DIR, WIFI_PASSWORD,
@@ -1198,6 +1199,22 @@ class SecureVoiceApp(tk.Tk):
 
     def _run_wifi_scan(self) -> None:
         self.wifi_scan_btn.state(["disabled"])
+
+        if platform.system() == "Windows":
+            # Windows has no standard monitor-mode API, so there's no
+            # aircrack-ng-based scan here -- fall back to the OS's own
+            # `netsh wlan show networks`, the same list the Windows
+            # taskbar Wi-Fi icon shows. Capture/Disrupt/Crack still need
+            # Linux + aircrack-ng and will say so if pressed.
+            self.wifi_real_status_var.set("scanning with Windows netsh ...")
+
+            def _run_windows():
+                aps, detail = windows_wifi.list_windows_networks()
+                self.after(0, self._on_wifi_scan_done, aps, detail)
+
+            threading.Thread(target=_run_windows, daemon=True).start()
+            return
+
         self.wifi_real_status_var.set("scanning ... (needs sudo, ~12s)")
 
         def _run():
@@ -1211,13 +1228,14 @@ class SecureVoiceApp(tk.Tk):
 
         threading.Thread(target=_run, daemon=True).start()
 
-    def _on_wifi_scan_done(self, aps) -> None:
+    def _on_wifi_scan_done(self, aps, detail: str | None = None) -> None:
         self.wifi_scan_btn.state(["!disabled"])
         values = [a.label() for a in aps]
         self.wifi_target_combo.configure(values=values, state="readonly" if values else "disabled")
         self._wifi_aps = dict(zip(values, aps))
         if not values:
-            self.wifi_real_status_var.set("no networks found -- check the adapter / sudo permissions")
+            self.wifi_real_status_var.set(
+                detail or "no networks found -- check the adapter / sudo permissions")
         else:
             self.wifi_real_status_var.set(
                 f"found {len(values)} networks -- pick the target (your own demo hotspot!)")
